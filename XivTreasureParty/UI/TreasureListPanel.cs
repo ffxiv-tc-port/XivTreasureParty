@@ -18,6 +18,11 @@ public sealed class TreasureListPanel
     private bool _showTemplate;
     private string? _previewKey;
     private string _previewText = string.Empty;
+    private volatile StatusLine? _status;
+
+    private sealed record StatusLine(string Message, bool IsError, DateTime Until);
+    private static readonly System.Numerics.Vector4 ErrorColor = new(1f, 0.4f, 0.4f, 1f);
+    private static readonly System.Numerics.Vector4 HintColor = new(1f, 0.7f, 0.3f, 1f);
 
     public TreasureListPanel()
     {
@@ -62,6 +67,8 @@ public sealed class TreasureListPanel
             ImGui.SetTooltip("把清單裡尚未完成的藏寶點「全部」畫到 Mappy 的地圖上（不只一個旗標）。\n"
                              + "需要安裝 Mappy；沒裝時這個選項不會有任何作用，原本的『地圖』按鈕照舊。\n"
                              + "標記可以在 Mappy 的設定裡以來源「XivTreasureParty」單獨關掉。");
+
+        DrawStatus();
 
         if (!Plugin.PartyService.IsInParty)
         {
@@ -192,11 +199,22 @@ public sealed class TreasureListPanel
             _ = Plugin.PartyService.ToggleTreasureCompleteAsync(t.FirebaseKey);
         ImGui.SameLine();
 
-        if (ImGui.SmallButton($"↑##u-{t.FirebaseKey}") && canModifyOrder && index > 0)
+        var canMoveUp = canModifyOrder && index > 0;
+        if (!canMoveUp) ImGui.BeginDisabled();
+        if (ImGui.SmallButton($"↑##u-{t.FirebaseKey}") && canMoveUp)
             _ = Plugin.PartyService.SwapTreasureOrderAsync(t.FirebaseKey, list[index - 1].FirebaseKey);
+        if (!canMoveUp) ImGui.EndDisabled();
+        if (!canMoveUp && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(canModifyOrder ? "已經是第一筆" : "房主已鎖定順序，只有房主能調整");
         ImGui.SameLine();
-        if (ImGui.SmallButton($"↓##d-{t.FirebaseKey}") && canModifyOrder && index < list.Count - 1)
+
+        var canMoveDown = canModifyOrder && index < list.Count - 1;
+        if (!canMoveDown) ImGui.BeginDisabled();
+        if (ImGui.SmallButton($"↓##d-{t.FirebaseKey}") && canMoveDown)
             _ = Plugin.PartyService.SwapTreasureOrderAsync(t.FirebaseKey, list[index + 1].FirebaseKey);
+        if (!canMoveDown) ImGui.EndDisabled();
+        if (!canMoveDown && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(canModifyOrder ? "已經是最後一筆" : "房主已鎖定順序，只有房主能調整");
         ImGui.SameLine();
 
         if (ImGui.SmallButton($"地圖##map-{t.FirebaseKey}"))
@@ -226,8 +244,47 @@ public sealed class TreasureListPanel
             ImGui.SetTooltip($"以 {NormalizeChatCommand(Plugin.Config.TreasureChatCommand)} 發送『地圖 ( X , Y )』，含可點擊的地圖連結");
         ImGui.SameLine();
 
+        // 不按 Ctrl 時照常畫（停用樣式會看起來像壞掉），只是點了不刪。
         if (ImGui.SmallButton($"刪除##rm-{t.FirebaseKey}"))
-            _ = Plugin.PartyService.RemoveTreasureAsync(t.FirebaseKey);
+        {
+            if (ImGui.GetIO().KeyCtrl)
+                RemoveTreasure(t);
+            else
+                ShowStatus("要按住 Ctrl 再點「刪除」才會刪除", isError: false);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("按住 Ctrl 再點才會刪除。\n刪的是整隊共用的清單，隊友那邊也會一起消失。");
+    }
+
+    private void RemoveTreasure(Treasure t)
+    {
+        var key = t.FirebaseKey;
+        var name = $"{MapData.GetMapName(t.MapId)} ( {t.Coords.X:0.0} , {t.Coords.Y:0.0} )";
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try { await Plugin.PartyService.RemoveTreasureAsync(key); }
+            catch (Exception ex)
+            {
+                Plugin.Log.Warning($"[RemoveTreasure] 刪除藏寶圖失敗：{name}：{ex.Message}");
+                ShowStatus($"刪除失敗（{name}）：{ex.Message}", isError: true);
+            }
+        });
+    }
+
+    private void ShowStatus(string message, bool isError)
+    {
+        // 背景工作會呼叫：整筆換掉參考，畫面那一幀不會讀到半新半舊的內容。
+        _status = new StatusLine(message, isError, DateTime.UtcNow.AddSeconds(isError ? 15 : 4));
+    }
+
+    private void DrawStatus()
+    {
+        var status = _status;
+        if (status == null || DateTime.UtcNow >= status.Until)
+            return;
+        ImGui.PushTextWrapPos(0f);
+        ImGui.TextColored(status.IsError ? ErrorColor : HintColor, status.Message);
+        ImGui.PopTextWrapPos();
     }
 
     /// <summary>
