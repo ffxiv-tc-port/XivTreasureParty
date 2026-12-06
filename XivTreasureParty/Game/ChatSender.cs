@@ -1,6 +1,7 @@
 using System;
 using System.Text;
 using Dalamud.Game.Text.SeStringHandling;
+using Dalamud.Memory;
 using FFXIVClientStructs.FFXIV.Client.System.String;
 using FFXIVClientStructs.FFXIV.Client.UI;
 
@@ -45,7 +46,10 @@ public sealed unsafe class ChatSender
         Utf8String* mes = null;
         try
         {
-            mes = Utf8String.FromSequence(bytes);
+            // FromSequence 照 C 字串讀到結尾 0 為止、自己不鎖住陣列；鎖到它回傳（已複製進原生字串）為止。
+            var terminated = bytes.NullTerminate();
+            fixed (byte* p = terminated)
+                mes = Utf8String.FromSequence(p);
             uiModule->ProcessChatBoxEntry(mes);
         }
         catch (Exception ex)
