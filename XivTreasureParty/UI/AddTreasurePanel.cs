@@ -127,7 +127,7 @@ public sealed class AddTreasurePanel
     {
         if (!Plugin.HuntReader.IsAvailable)
         {
-            ImGui.TextDisabled("(讀取藏寶圖功能不可用，signature 解析失敗)");
+            ImGui.TextDisabled("(讀取藏寶圖功能停用：特徵碼對不上或核對不符，遊戲改版後需要更新)");
             ImGui.Spacing();
             return;
         }

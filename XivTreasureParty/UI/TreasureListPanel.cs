@@ -68,6 +68,13 @@ public sealed class TreasureListPanel
                              + "需要安裝 Mappy；沒裝時這個選項不會有任何作用，原本的『地圖』按鈕照舊。\n"
                              + "標記可以在 Mappy 的設定裡以來源「XivTreasureParty」單獨關掉。");
 
+        if (!Plugin.MapLinkAutoConverter.IsAvailable)
+        {
+            ImGui.TextDisabled("收到的座標文字轉地圖連結：停用");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("遊戲改版後特徵碼對不上或核對不符，這項功能先停用（不影響發送）；等插件更新。");
+        }
+
         DrawStatus();
 
         if (!Plugin.PartyService.IsInParty)

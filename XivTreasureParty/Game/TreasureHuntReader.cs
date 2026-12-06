@@ -1,6 +1,6 @@
 using System;
-using Dalamud.Plugin.Services;
-using Dalamud.Utility.Signatures;
+using System.Runtime.InteropServices;
+using Dalamud.Game;
 
 namespace XivTreasureParty.Game;
 
@@ -9,42 +9,57 @@ namespace XivTreasureParty.Game;
 /// 用 SimpleMapTracker 的 signature，讀遊戲內建的 TreasureHuntManager 狀態。
 /// 沒有 hook，只做 sig scan + 呼叫 getter。
 /// </summary>
+/// <remarks>
+/// 三條特徵碼找不到、或解出的位址形狀核對不符（見 <see cref="CodeShape"/>），對應欄位留 null／0，
+/// <see cref="IsAvailable"/> 為 false、讀取功能整項停用：命中錯處時呼叫下去＝呼叫任意函式，攔不到。
+/// </remarks>
 public sealed unsafe class TreasureHuntReader
 {
     private delegate uint GetCurrentTreasureHuntRankDelegate(nint a1);
     private delegate ushort GetCurrentTreasureHuntSpotDelegate(nint a1);
 
-    // 三條都明寫 Fallible：遊戲改版後對不上的那一條欄位留 null／0（建構子逐條印 Warning），
-    // IsAvailable 為 false、讀取功能整項停用；不靠「擲例外再接住」。
-    [Signature("E8 ?? ?? ?? ?? 0F B6 D0 45 0F B6 CE", ScanType = ScanType.Text, Fallibility = Fallibility.Fallible)]
-    private readonly GetCurrentTreasureHuntRankDelegate? _getRank = null;
+    private const string RankSig = "E8 ?? ?? ?? ?? 0F B6 D0 45 0F B6 CE";
+    private const string SpotSig = "E8 ?? ?? ?? ?? 44 0F B7 C0 45 33 C9 0F B7 D3";
+    private const string ManagerSig = "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75 E4";
+    private const string RankShape = "48 83 EC 28 E8";
+    private const string SpotShape = "0F B7 01 C3"; // movzx eax, word [rcx]; ret
 
-    [Signature("E8 ?? ?? ?? ?? 44 0F B7 C0 45 33 C9 0F B7 D3", ScanType = ScanType.Text, Fallibility = Fallibility.Fallible)]
-    private readonly GetCurrentTreasureHuntSpotDelegate? _getSpot = null;
-
-    [Signature("48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75 E4", Offset = 3, ScanType = ScanType.StaticAddress, Fallibility = Fallibility.Fallible)]
-    private readonly nint _treasureHuntManager = nint.Zero;
+    private readonly GetCurrentTreasureHuntRankDelegate? _getRank;
+    private readonly GetCurrentTreasureHuntSpotDelegate? _getSpot;
+    private readonly nint _treasureHuntManager;
 
     public bool IsAvailable => _getRank != null && _getSpot != null && _treasureHuntManager != nint.Zero;
 
-    public TreasureHuntReader(IGameInteropProvider interop)
+    public TreasureHuntReader(ISigScanner scanner)
     {
+        const string lost = "「從遊戲讀取當前藏寶圖」與打開藏寶圖時的自動選取／自動開地圖停用";
         try
         {
-            interop.InitializeFromAttributes(this);
+            if (!scanner.TryScanText(RankSig, out var rank))
+                Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼對不上 GetCurrentTreasureHuntRank（遊戲改版後需要更新）：{lost}");
+            else if (!CodeShape.MatchesAt(scanner, rank, RankShape))
+                Plugin.Log.Warning($"[TreasureHuntReader] GetCurrentTreasureHuntRank 形狀核對不符（遊戲改版後需要更新）：{lost}");
+            else
+                _getRank = Marshal.GetDelegateForFunctionPointer<GetCurrentTreasureHuntRankDelegate>(rank);
+
+            if (!scanner.TryScanText(SpotSig, out var spot))
+                Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼對不上 GetCurrentTreasureHuntSpot（遊戲改版後需要更新）：{lost}");
+            else if (!CodeShape.MatchesAt(scanner, spot, SpotShape))
+                Plugin.Log.Warning($"[TreasureHuntReader] GetCurrentTreasureHuntSpot 形狀核對不符（遊戲改版後需要更新）：{lost}");
+            else
+                _getSpot = Marshal.GetDelegateForFunctionPointer<GetCurrentTreasureHuntSpotDelegate>(spot);
+
+            if (!scanner.TryGetStaticAddressFromSig(ManagerSig, out var manager))
+                Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼對不上 TreasureHuntManager（遊戲改版後需要更新）：{lost}");
+            else if (!CodeShape.InData(scanner, manager))
+                Plugin.Log.Warning($"[TreasureHuntReader] TreasureHuntManager 位址不在資料區段（遊戲改版後需要更新）：{lost}");
+            else
+                _treasureHuntManager = manager;
         }
         catch (Exception ex)
         {
-            Plugin.Log.Warning($"[TreasureHuntReader] signature 解析失敗（遊戲更新後可能需要更新 sig）: {ex.Message}");
+            Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼解析失敗：{ex.Message}：{lost}");
         }
-
-        const string lost = "「從遊戲讀取當前藏寶圖」與打開藏寶圖時的自動選取／自動開地圖停用";
-        if (_getRank == null)
-            Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼對不上 GetCurrentTreasureHuntRank（遊戲改版後需要更新）：{lost}");
-        if (_getSpot == null)
-            Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼對不上 GetCurrentTreasureHuntSpot（遊戲改版後需要更新）：{lost}");
-        if (_treasureHuntManager == nint.Zero)
-            Plugin.Log.Warning($"[TreasureHuntReader] 特徵碼對不上 TreasureHuntManager（遊戲改版後需要更新）：{lost}");
     }
 
     /// <summary>

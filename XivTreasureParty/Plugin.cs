@@ -60,7 +60,8 @@ public sealed class Plugin : IDalamudPlugin
         IFramework framework,
         IGameInteropProvider gameInterop,
         IGameGui gameGui,
-        IObjectTable objectTable)
+        IObjectTable objectTable,
+        Dalamud.Game.ISigScanner sigScanner)
     {
         PluginInterface = pluginInterface;
         CommandManager = commandManager;
@@ -94,9 +95,9 @@ public sealed class Plugin : IDalamudPlugin
         SyncService = new SyncService(FirebaseStream, realtime: FirebaseRealtime);
         Heartbeat = new HeartbeatService(FirebaseDb, PartyService, FirebaseAuth);
         ChatSender = new ChatSender();
-        HuntReader = new TreasureHuntReader(gameInterop);
+        HuntReader = new TreasureHuntReader(sigScanner);
         HuntAutoCapture = new HuntAutoCapture(framework);
-        MapLinkAutoConverter = new MapLinkAutoConverter(gameInterop);
+        MapLinkAutoConverter = new MapLinkAutoConverter(gameInterop, sigScanner);
         MappyMarkers = new MappyMarkerBridge(framework, SyncService);
 
         Window = new PluginWindow();
