@@ -16,7 +16,5 @@ public sealed class BackendSelector
 
     public BackendEndpoint Current => _current;
 
-    public bool IsCustom => _current.Kind == BackendKind.Custom;
-
     public void Set(BackendEndpoint endpoint) => _current = endpoint;
 }

@@ -52,10 +52,4 @@ public static class GradeData
 
     public static TreasureGrade? GetByItemId(int itemId)
         => ByItemId.TryGetValue(itemId, out var g) ? g : null;
-
-    public static string GetGradeLabel(int itemId)
-    {
-        var g = GetByItemId(itemId);
-        return g == null ? $"#{itemId}" : g.Label;
-    }
 }

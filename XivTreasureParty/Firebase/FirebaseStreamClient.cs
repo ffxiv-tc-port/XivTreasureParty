@@ -81,10 +81,6 @@ public sealed class StreamHttpException : FirebaseException
         Body = body;
     }
 
-    /// <summary>規則不准讀這個位置（Firebase 回 401／403 並帶「Permission denied」）。</summary>
-    public bool IsPermissionDenied =>
-        StatusCode is 401 or 403 && Body.Contains("Permission denied", StringComparison.OrdinalIgnoreCase);
-
     internal static string Shorten(string s, int max)
     {
         s = s.Replace("\r", " ").Replace("\n", " ").Trim();
@@ -137,16 +133,6 @@ public sealed class FirebaseStreamClient : IDisposable
 
     /// <summary>目前還活著的訂閱。ConcurrentDictionary.Values 本身就是快照，列舉時不會被中途改動。</summary>
     public ICollection<StreamSubscription> ActiveSubscriptions => _subscriptions.Values;
-
-    /// <summary>要求所有訂閱立刻重試一次（插隊，不等退避時間走完）。</summary>
-    public void ReconnectAll()
-    {
-        foreach (var sub in _subscriptions.Values)
-        {
-            try { sub.RequestImmediateRetry(); }
-            catch (Exception ex) { Plugin.Log.Warning($"[Stream] 手動重連要求失敗: {ex.Message}"); }
-        }
-    }
 
     internal void Remove(Guid id) => _subscriptions.TryRemove(id, out _);
 
@@ -673,9 +659,4 @@ public sealed class StreamEvent
             return doc.RootElement.Clone();
         }
     }
-
-    public T? DeserializeData<T>() =>
-        string.IsNullOrWhiteSpace(DataJson) || DataJson == "null"
-            ? default
-            : JsonSerializer.Deserialize<T>(DataJson, FirebaseDatabaseClient.JsonOptions);
 }
