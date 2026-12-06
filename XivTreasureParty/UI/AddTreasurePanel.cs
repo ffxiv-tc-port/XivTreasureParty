@@ -101,7 +101,7 @@ public sealed class AddTreasurePanel
         ImGui.Spacing();
         var disabled = _busy;
         if (disabled) ImGui.BeginDisabled();
-        if (ImGui.Button("加入清單", new System.Numerics.Vector2(-1, 30)))
+        if (ImGui.Button("加入清單", new System.Numerics.Vector2(-1, UiScale.Px(30))))
         {
             var spot = currentSpot;
             RunAsync(async () =>
@@ -132,7 +132,7 @@ public sealed class AddTreasurePanel
             return;
         }
 
-        if (ImGui.Button("從遊戲讀取當前藏寶圖", new System.Numerics.Vector2(-1, 26)))
+        if (ImGui.Button("從遊戲讀取當前藏寶圖", new System.Numerics.Vector2(-1, UiScale.Px(26))))
         {
             var decoded = Plugin.HuntReader.ReadAndResolve();
             if (decoded == null)

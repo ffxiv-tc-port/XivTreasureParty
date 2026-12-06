@@ -33,6 +33,8 @@ public sealed class HuntAutoCapture : IDisposable
         if (_running) return;
         if (!Plugin.Config.AutoCaptureOnDecode && !Plugin.Config.AutoOpenMapOnCapture) return;
         if (!Plugin.HuntReader.IsAvailable) return;
+        // 建構子在執行緒池跑、Window 最後才指派；那之前不輪詢，免得把這張圖記成已處理卻沒預選到。
+        if (Plugin.Window == null) return;
 
         var now = DateTime.UtcNow;
         if (now < _nextPollUtc) return;
