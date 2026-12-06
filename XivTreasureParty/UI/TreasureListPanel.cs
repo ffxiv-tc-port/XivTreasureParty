@@ -20,6 +20,9 @@ public sealed class TreasureListPanel
     private string _previewText = string.Empty;
     private volatile StatusLine? _status;
 
+    // 順序互換是「讀兩筆再寫回」，兩筆同時在途會寫出兩邊同值；一次只放一筆，結束（含失敗）才放下一筆。
+    private volatile bool _orderInFlight;
+
     private sealed record StatusLine(string Message, bool IsError, DateTime Until);
     private static readonly System.Numerics.Vector4 ErrorColor = new(1f, 0.4f, 0.4f, 1f);
     private static readonly System.Numerics.Vector4 HintColor = new(1f, 0.7f, 0.3f, 1f);
@@ -201,27 +204,31 @@ public sealed class TreasureListPanel
 
         ImGui.TableNextColumn();
         var canModifyOrder = Plugin.PartyService.CanModifyOrder();
+        var orderBusy = _orderInFlight;
 
         if (ImGui.SmallButton((t.Completed ? "取消" : "完成") + $"##c-{t.FirebaseKey}"))
-            _ = Plugin.PartyService.ToggleTreasureCompleteAsync(t.FirebaseKey);
+        {
+            var key = t.FirebaseKey;
+            RunTreasureOp(t.Completed ? "取消完成" : "標記完成", () => Plugin.PartyService.ToggleTreasureCompleteAsync(key));
+        }
         ImGui.SameLine();
 
-        var canMoveUp = canModifyOrder && index > 0;
+        var canMoveUp = canModifyOrder && index > 0 && !orderBusy;
         if (!canMoveUp) ImGui.BeginDisabled();
         if (ImGui.SmallButton($"↑##u-{t.FirebaseKey}") && canMoveUp)
-            _ = Plugin.PartyService.SwapTreasureOrderAsync(t.FirebaseKey, list[index - 1].FirebaseKey);
+            SwapOrder(t.FirebaseKey, list[index - 1].FirebaseKey);
         if (!canMoveUp) ImGui.EndDisabled();
         if (!canMoveUp && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(canModifyOrder ? "已經是第一筆" : "房主已鎖定順序，只有房主能調整");
+            ImGui.SetTooltip(!canModifyOrder ? "房主已鎖定順序，只有房主能調整" : orderBusy ? "上一次調整順序還在送出中" : "已經是第一筆");
         ImGui.SameLine();
 
-        var canMoveDown = canModifyOrder && index < list.Count - 1;
+        var canMoveDown = canModifyOrder && index < list.Count - 1 && !orderBusy;
         if (!canMoveDown) ImGui.BeginDisabled();
         if (ImGui.SmallButton($"↓##d-{t.FirebaseKey}") && canMoveDown)
-            _ = Plugin.PartyService.SwapTreasureOrderAsync(t.FirebaseKey, list[index + 1].FirebaseKey);
+            SwapOrder(t.FirebaseKey, list[index + 1].FirebaseKey);
         if (!canMoveDown) ImGui.EndDisabled();
         if (!canMoveDown && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(canModifyOrder ? "已經是最後一筆" : "房主已鎖定順序，只有房主能調整");
+            ImGui.SetTooltip(!canModifyOrder ? "房主已鎖定順序，只有房主能調整" : orderBusy ? "上一次調整順序還在送出中" : "已經是最後一筆");
         ImGui.SameLine();
 
         if (ImGui.SmallButton($"地圖##map-{t.FirebaseKey}"))
@@ -274,6 +281,31 @@ public sealed class TreasureListPanel
             {
                 Plugin.Log.Warning($"[RemoveTreasure] 刪除藏寶圖失敗：{name}：{ex.Message}");
                 ShowStatus($"刪除失敗（{name}）：{ex.Message}", isError: true);
+            }
+        });
+    }
+
+    private void SwapOrder(string key1, string key2)
+    {
+        if (_orderInFlight) return;
+        _orderInFlight = true;
+        RunTreasureOp("調整順序", () => Plugin.PartyService.SwapTreasureOrderAsync(key1, key2), () => _orderInFlight = false);
+    }
+
+    /// <summary>清單上的按鈕操作：在執行緒池跑，失敗時清單上方顯示紅字並記一行 Warning；<paramref name="always"/> 一定會跑。</summary>
+    private void RunTreasureOp(string what, Func<System.Threading.Tasks.Task> op, Action? always = null)
+    {
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try { await op(); }
+            catch (Exception ex)
+            {
+                Plugin.Log.Warning($"[TreasureList] {what}失敗：{ex.Message}");
+                ShowStatus($"{what}失敗：{ex.Message}", isError: true);
+            }
+            finally
+            {
+                always?.Invoke();
             }
         });
     }

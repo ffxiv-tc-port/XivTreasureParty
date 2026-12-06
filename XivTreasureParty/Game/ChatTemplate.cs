@@ -60,8 +60,37 @@ public static class ChatTemplate
         return s.Length == 0 ? Default : s;
     }
 
+    /// <summary>代入值（隊友可改的欄位）的位元組上限。</summary>
+    public const int MaxValueBytes = 96;
+
+    /// <summary>
+    /// 代入值的清洗：換行與控制字元、格式字元、私用區字元、「&lt;」「&gt;」都拿掉，連續空白併成一個，限長。
+    /// 一般角色名、「角色名@伺服器」、傳送水晶名不受影響。
+    /// </summary>
+    public static string SanitizeValue(string? value)
+    {
+        var sb = new StringBuilder();
+        foreach (var ch in value ?? string.Empty)
+        {
+            var space = ch is '\r' or '\n' or '\t' or (char)0x2028 or (char)0x2029;
+            if (!space && (char.IsControl(ch) || ch is >= (char)0xE000 and <= (char)0xF8FF or '<' or '>'
+                           || char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.Format))
+                continue;
+            if ((space || ch == ' ') && (sb.Length == 0 || sb[^1] == ' ')) continue;
+            sb.Append(space ? ' ' : ch);
+        }
+        var s = sb.ToString().TrimEnd();
+        while (Encoding.UTF8.GetByteCount(s) > MaxValueBytes)
+            s = s[..^1];
+        if (s.Length > 0 && char.IsHighSurrogate(s[^1]))
+            s = s[..^1];
+        return s;
+    }
+
     public static List<Part> Render(string template, Values v)
     {
+        v = v with { Player = SanitizeValue(v.Player), CrystalName = v.CrystalName == null ? null : SanitizeValue(v.CrystalName) };
+
         var parts = new List<Part>();
         var text = new StringBuilder();
         var hasMapText = template.Contains("{地圖}", StringComparison.Ordinal);
