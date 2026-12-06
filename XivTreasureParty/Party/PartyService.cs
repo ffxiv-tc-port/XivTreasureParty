@@ -32,6 +32,17 @@ public sealed class PartyService
 
     public bool IsInParty => !string.IsNullOrEmpty(CurrentPartyCode);
 
+    private volatile string? _sessionLostReason;
+
+    /// <summary>
+    /// 還記著隊伍代碼，但這個隊伍已經不能用了（隊伍被刪、伺服器一直拒絕成員資料、登入身分換了）。
+    /// 串流與心跳已停；只剩「離開隊伍」清狀態。null＝正常。
+    /// </summary>
+    public string? SessionLostReason => _sessionLostReason;
+
+    /// <summary>第一次判定隊伍不能用時觸發一次（在執行緒池上）；訂閱端負責停串流與心跳。</summary>
+    public event Action? SessionLost;
+
     /// <summary>目前後端的人數上限；null＝由伺服器決定（臨時伺服器）。</summary>
     public int? MemberLimit => _backend.Current.Kind == BackendKind.Cycleapple ? MaxMembers : null;
 
@@ -59,7 +70,7 @@ public sealed class PartyService
         if (string.IsNullOrEmpty(code))
             throw new Exception("無法生成唯一的隊伍代碼，請稍後再試");
 
-        Nickname = ResolveNickname(nickname, uid);
+        Nickname = await ResolveNicknameAsync(nickname, uid).ConfigureAwait(false);
         var expiresAt = DateTimeOffset.UtcNow.AddHours(PartyExpiryHours).ToUnixTimeMilliseconds();
 
         var payload = new Dictionary<string, object?>
@@ -90,6 +101,7 @@ public sealed class PartyService
         ExpiresAt = expiresAt;
         IsLeader = true;
         OrderLocked = false;
+        _sessionLostReason = null;
         PersistState();
 
         Plugin.Log.Info($"隊伍建立成功：{code}");
@@ -117,17 +129,15 @@ public sealed class PartyService
         if (root == null)
             throw new PartyGoneException("找不到此隊伍，請確認代碼是否正確");
 
+        // 刻意只回報不刪：判斷用的是本機時鐘，時鐘偏差時刪掉的可能是還有人在用的隊伍；清理交給伺服器與建立者。
         if (root.Meta?.ExpiresAt is { } exp && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > exp)
-        {
-            try { await _db.RemoveAsync($"parties/{partyCode}").ConfigureAwait(false); } catch { }
             throw new PartyGoneException("此隊伍已過期");
-        }
 
         var memberCount = root.Members?.Count ?? 0;
         if (kind == BackendKind.Cycleapple && memberCount >= MaxMembers && !(root.Members?.ContainsKey(uid) ?? false))
             throw new Exception($"隊伍已滿 ({MaxMembers}/{MaxMembers})");
 
-        Nickname = ResolveNickname(nickname, uid);
+        Nickname = await ResolveNicknameAsync(nickname, uid).ConfigureAwait(false);
 
         var member = new Dictionary<string, object?>
         {
@@ -143,6 +153,7 @@ public sealed class PartyService
         ExpiresAt = root.Meta?.ExpiresAt;
         IsLeader = (bool)(member["isLeader"] ?? false);
         OrderLocked = root.Meta?.OrderLocked ?? false;
+        _sessionLostReason = null;
         PersistState();
 
         Plugin.Log.Info($"已加入隊伍：{partyCode}");
@@ -256,12 +267,6 @@ public sealed class PartyService
         return _db.SetAsync($"parties/{CurrentPartyCode}/treasures/{firebaseKey}/player", player);
     }
 
-    public Task UpdateTreasureOrderAsync(string firebaseKey, int newOrder)
-    {
-        EnsureInParty();
-        return _db.SetAsync($"parties/{CurrentPartyCode}/treasures/{firebaseKey}/order", newOrder);
-    }
-
     public async Task SwapTreasureOrderAsync(string key1, string key2)
     {
         EnsureInParty();
@@ -368,16 +373,44 @@ public sealed class PartyService
     public void SetOrderLocked(bool locked) => OrderLocked = locked;
     public void SetExpiresAt(long? expiresAt) => ExpiresAt = expiresAt;
 
+    /// <summary>判定目前隊伍已不能用（只在隊伍中、且第一次判定時生效）；不清隊伍代碼，讓面板還看得到是哪一隊。</summary>
+    public void MarkSessionLost(string reason)
+    {
+        if (!IsInParty || _sessionLostReason != null) return;
+        _sessionLostReason = reason;
+        Plugin.Log.Information($"隊伍 {CurrentPartyCode} 已不能使用：{reason}；已停止同步與心跳，按「離開隊伍」清除");
+        _ = Task.Run(() =>
+        {
+            try { SessionLost?.Invoke(); }
+            catch (Exception ex) { Plugin.Log.Warning($"停止同步與心跳失敗：{ex.Message}"); }
+        });
+    }
+
     /// <summary>臨時伺服器不自動帶角色名（只用使用者自己填的，否則「玩家xxxx」）。</summary>
-    private string ResolveNickname(string? explicitName, string uid)
+    private async Task<string> ResolveNicknameAsync(string? explicitName, string uid)
     {
         if (!string.IsNullOrWhiteSpace(explicitName)) return explicitName!;
         if (Kind == BackendKind.Cycleapple)
         {
-            var auto = XivTreasureParty.Game.PlayerInfo.GetAutoNickname();
+            var auto = await ReadAutoNicknameOnFrameworkAsync().ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(auto)) return auto!;
         }
         return $"玩家{uid[..Math.Min(4, uid.Length)]}";
+    }
+
+    // 角色名要在 framework 執行緒讀（呼叫端在執行緒池）；接續一律回執行緒池，不在主執行緒上跑後面的網路請求。
+    private static Task<string?> ReadAutoNicknameOnFrameworkAsync()
+    {
+        if (FrameworkUnloadGuard.ShouldSkip("讀取角色名"))
+            return Task.FromResult<string?>(null);
+
+        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Plugin.Framework.RunOnFrameworkThread(() =>
+        {
+            try { tcs.TrySetResult(XivTreasureParty.Game.PlayerInfo.GetAutoNickname()); }
+            catch (Exception ex) { tcs.TrySetException(ex); }
+        });
+        return tcs.Task;
     }
 
     private void EnsureInParty()
@@ -400,6 +433,7 @@ public sealed class PartyService
         ExpiresAt = null;
         IsLeader = false;
         OrderLocked = false;
+        _sessionLostReason = null;
         Plugin.Config.SetLastPartyCode(Kind, null);
         Plugin.Config.Save();
     }

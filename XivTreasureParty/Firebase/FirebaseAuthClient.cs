@@ -72,9 +72,10 @@ public sealed class FirebaseAuthClient : IDisposable
                     await RefreshAsyncInternal(endpoint, ct).ConfigureAwait(false);
                     return IdToken!;
                 }
-                catch (Exception ex)
+                catch (RefreshRejectedException ex)
                 {
-                    Plugin.Log.Warning($"Token refresh 失敗，改走匿名登入：{ex.Message}");
+                    // 只有換證端點明說這組憑證作廢才換身分；逾時、5xx、429 原樣擲出，保留舊憑證下次再試。
+                    Plugin.Log.Warning($"Token refresh 被拒（{ex.ErrorCode}），改走匿名登入（會換成新的匿名身分）");
                 }
             }
 
@@ -86,8 +87,6 @@ public sealed class FirebaseAuthClient : IDisposable
             _mutex.Release();
         }
     }
-
-    public Task<string> GetFreshTokenAsync(CancellationToken ct = default) => EnsureSignedInAsync(ct);
 
     private void LoadSlot(BackendEndpoint endpoint)
     {
@@ -144,7 +143,11 @@ public sealed class FirebaseAuthClient : IDisposable
         using var resp = await _http.PostAsync(url, form, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
+        {
+            if ((int)resp.StatusCode == 400 && RefreshRejectedException.TryParse(raw) is { } rejected)
+                throw rejected;
             throw new Exception($"refresh 失敗 ({(int)resp.StatusCode}): {raw}");
+        }
 
         var data = JsonSerializer.Deserialize<RefreshResponse>(raw)
                    ?? throw new Exception("refresh 回應無法解析");
@@ -172,6 +175,35 @@ public sealed class FirebaseAuthClient : IDisposable
     {
         _http.Dispose();
         _mutex.Dispose();
+    }
+
+    /// <summary>換證端點回 400 且錯誤碼表示這組 refresh token 再也不能用（Firebase Auth REST 的 <c>error.message</c>）。</summary>
+    internal sealed class RefreshRejectedException : Exception
+    {
+        private static readonly string[] InvalidCredentialCodes =
+            { "INVALID_REFRESH_TOKEN", "TOKEN_EXPIRED", "USER_NOT_FOUND", "USER_DISABLED" };
+
+        public string ErrorCode { get; }
+
+        private RefreshRejectedException(string code) : base($"refresh token 已失效：{code}") => ErrorCode = code;
+
+        /// <summary>錯誤碼可能帶「 : 說明」尾巴，只比對開頭那一段。</summary>
+        public static RefreshRejectedException? TryParse(string raw)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(raw);
+                if (!doc.RootElement.TryGetProperty("error", out var err) ||
+                    !err.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.String)
+                    return null;
+                var code = msg.GetString()!.Split(new[] { ' ', ':' }, 2)[0];
+                return Array.IndexOf(InvalidCredentialCodes, code) >= 0 ? new RefreshRejectedException(code) : null;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
     }
 
     private sealed class SignUpResponse

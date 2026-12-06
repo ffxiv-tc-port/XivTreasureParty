@@ -94,6 +94,13 @@ public sealed class Plugin : IDalamudPlugin
         PartyService = new PartyService(FirebaseDb, FirebaseAuth, Backend);
         SyncService = new SyncService(FirebaseStream, realtime: FirebaseRealtime);
         Heartbeat = new HeartbeatService(FirebaseDb, PartyService, FirebaseAuth);
+        PartyService.SessionLost += () =>
+        {
+            // 事件在執行緒池上晚一步才跑；這之間使用者已離開並重新加入的話，不能停掉新的那一輪。
+            if (PartyService.SessionLostReason == null) return;
+            Heartbeat.Stop();
+            SyncService.Stop();
+        };
         ChatSender = new ChatSender();
         HuntReader = new TreasureHuntReader(sigScanner);
         HuntAutoCapture = new HuntAutoCapture(framework);
@@ -245,6 +252,7 @@ public sealed class Plugin : IDalamudPlugin
         try { FirebaseStream.Dispose(); } catch { }
         try { FirebaseRealtime.Dispose(); } catch { }
         try { FirebaseAuth.Dispose(); } catch { }
+        try { FirebaseDb.Dispose(); } catch { }
 
         CommandManager.RemoveHandler(CommandMain);
 

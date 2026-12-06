@@ -68,10 +68,13 @@ public sealed class SyncService
 
     public PartyMeta? Meta { get; private set; }
 
-    public event Action? MembersChanged;
     public event Action? TreasuresChanged;
-    public event Action? MetaChanged;
-    public event Action<Exception>? SyncError;
+
+    // 串流事件與本機增刪都照到達順序進這條佇列，在 framework 執行緒依序套用：
+    // RunOnFrameworkThread 同一幀內不保序，逐筆轉派會讓較舊的整筆覆寫蓋掉較新的子欄位更新。
+    // 每筆帶入列當時的世代，Stop／換隊之後才輪到的舊事件直接丟掉。
+    private readonly ConcurrentQueue<(int Generation, Action Work, string Scope)> _applyQueue = new();
+    private int _draining;
 
     /// <param name="stream">SSE 串流用戶端（WebSocket 用不了或沒開時用）。</param>
     /// <param name="preferSingleStream">每次 Start 時讀一次；null＝讀設定 <c>SingleStreamSync</c>。</param>
@@ -129,7 +132,7 @@ public sealed class SyncService
     {
         _partySub = Open(
             $"parties/{partyCode}",
-            ev => RunSafeOnFrameworkThread(() => ApplyPartyEvent(ev), "party"),
+            ev => EnqueueApply(generation, () => ApplyPartyEvent(ev), "party"),
             ex => OnSingleStreamError(ex, partyCode, generation),
             partyCode, generation, single: true);
     }
@@ -138,19 +141,19 @@ public sealed class SyncService
     {
         _membersSub = Open(
             $"parties/{partyCode}/members",
-            ev => RunSafeOnFrameworkThread(() => ApplyMembers(ev), "members"),
+            ev => EnqueueApply(generation, () => ApplyMembers(ev), "members"),
             ex => OnStreamError(ex, partyCode, generation),
             partyCode, generation, single: false);
 
         _treasuresSub = Open(
             $"parties/{partyCode}/treasures",
-            ev => RunSafeOnFrameworkThread(() => ApplyTreasures(ev), "treasures"),
+            ev => EnqueueApply(generation, () => ApplyTreasures(ev), "treasures"),
             ex => OnStreamError(ex, partyCode, generation),
             partyCode, generation, single: false);
 
         _metaSub = Open(
             $"parties/{partyCode}/meta",
-            ev => RunSafeOnFrameworkThread(() => HandleMeta(ev), "meta"),
+            ev => EnqueueApply(generation, () => HandleMeta(ev), "meta"),
             ex => OnStreamError(ex, partyCode, generation),
             partyCode, generation, single: false);
     }
@@ -162,7 +165,6 @@ public sealed class SyncService
             FallBackToSse(unavailable, partyCode, generation);
             return;
         }
-        try { SyncError?.Invoke(ex); } catch { }
     }
 
     /// <summary>WebSocket 用不了：這一輪改走 SSE（之後照 SSE 的規則決定一條或三條）。下次建立／加入隊伍會再試 WebSocket。</summary>
@@ -219,7 +221,6 @@ public sealed class SyncService
             FallBackToSse(unavailable, partyCode, generation);
             return;
         }
-        try { SyncError?.Invoke(ex); } catch { }
 
         var denied = ex is StreamCancelledException || ex is StreamHttpException { StatusCode: 401 or 403 };
         if (!denied) return;
@@ -241,25 +242,41 @@ public sealed class SyncService
         });
     }
 
-    private static void RunSafeOnFrameworkThread(Action action, string scope)
+    private void EnqueueApply(int generation, Action work, string scope)
     {
         // 卸載窗內轉派會就地在 SSE 的執行緒上跑，那時改 snapshot 或觸發 UI 回調都不安全。
         if (FrameworkUnloadGuard.ShouldSkip(scope))
             return;
 
-        // 包一層 try/catch + 觀察 Task exception，避免 unobserved exception 終結整個 SSE callback。
-        Plugin.Framework.RunOnFrameworkThread(() =>
-        {
-            try { action(); }
-            catch (Exception ex)
-            {
-                Plugin.Log.Error(ex, $"[Sync:{scope}] 處理事件時例外");
-            }
-        }).ContinueWith(t =>
+        _applyQueue.Enqueue((generation, work, scope));
+        Plugin.Framework.RunOnFrameworkThread(DrainApplyQueue).ContinueWith(t =>
         {
             if (t.Exception != null)
                 Plugin.Log.Error(t.Exception, $"[Sync:{scope}] framework task 例外");
         }, System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    /// <summary>在 framework 執行緒上依入列順序清空佇列；重入（套用中又轉派）時直接返回，由外層接著清。</summary>
+    private void DrainApplyQueue()
+    {
+        while (Interlocked.CompareExchange(ref _draining, 1, 0) == 0)
+        {
+            try
+            {
+                while (_applyQueue.TryDequeue(out var item))
+                {
+                    if (item.Generation != Volatile.Read(ref _generation)) continue;
+                    try { item.Work(); }
+                    catch (Exception ex) { Plugin.Log.Error(ex, $"[Sync:{item.Scope}] 處理事件時例外"); }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _draining, 0);
+            }
+
+            if (_applyQueue.IsEmpty) return;
+        }
     }
 
     /// <summary>離開／切換隊伍。呼叫端多半在執行緒池上（UI 按鈕都包在 Task.Run 裡）。</summary>
@@ -279,10 +296,10 @@ public sealed class SyncService
         }
 
         Meta = null;
-    }
 
-    /// <summary>目前訂閱中的隊伍代碼（沒訂閱時為 null）。</summary>
-    public string? CurrentCode => _currentCode;
+        // 換成空快照不會自己發事件；不通知的話 Mappy 標記要等下一次定期重推才會消失。
+        NotifyTreasuresChanged();
+    }
 
     /// <summary>目前是合併的單條串流（false＝三條或沒有訂閱）。</summary>
     public bool IsSingleStream => _partySub != null;
@@ -468,10 +485,7 @@ public sealed class SyncService
     public void UpsertTreasureLocal(string key, Treasure t)
     {
         // 呼叫端在 await 之後的執行緒池上。
-        if (FrameworkUnloadGuard.ShouldSkip("本地新增藏寶圖"))
-            return;
-
-        Plugin.Framework.RunOnFrameworkThread(() =>
+        EnqueueApply(Volatile.Read(ref _generation), () =>
         {
             t.FirebaseKey = key;
             lock (_writeLock)
@@ -482,16 +496,13 @@ public sealed class SyncService
 
             // 事件放在鎖外：訂閱端會碰 UI 狀態。
             TreasuresChanged?.Invoke();
-        });
+        }, "本地新增藏寶圖");
     }
 
     /// <summary>同上，刪除時也補一個本地刪除（remove 在 SSE 醒來前不會出現）。</summary>
     public void RemoveTreasureLocal(string key)
     {
-        if (FrameworkUnloadGuard.ShouldSkip("本地刪除藏寶圖"))
-            return;
-
-        Plugin.Framework.RunOnFrameworkThread(() =>
+        EnqueueApply(Volatile.Read(ref _generation), () =>
         {
             bool removed;
             lock (_writeLock)
@@ -503,17 +514,12 @@ public sealed class SyncService
 
             if (removed)
                 TreasuresChanged?.Invoke();
-        });
+        }, "本地刪除藏寶圖");
     }
 
     /// <summary>給 PartyService 在批次本機更新 order 後通知 UI 重畫。</summary>
-    public void NotifyTreasuresChanged()
-    {
-        if (FrameworkUnloadGuard.ShouldSkip("藏寶圖清單通知"))
-            return;
-
-        Plugin.Framework.RunOnFrameworkThread(() => TreasuresChanged?.Invoke());
-    }
+    public void NotifyTreasuresChanged() =>
+        EnqueueApply(Volatile.Read(ref _generation), () => TreasuresChanged?.Invoke(), "藏寶圖清單通知");
 
     /// <summary>成員事件：複製一份→改副本→整體發佈。只在 framework 執行緒上執行。</summary>
     private void ApplyMembers(StreamEvent ev)
@@ -524,8 +530,6 @@ public sealed class SyncService
             ApplyPut(next, ev, ApplyMemberValue);
             Volatile.Write(ref _members, next);
         }
-
-        MembersChanged?.Invoke();
     }
 
     /// <summary>藏寶圖事件：同 <see cref="ApplyMembers"/>。解析失敗時整份副本丟掉，不會留半套。</summary>
@@ -707,6 +711,10 @@ public sealed class SyncService
             Meta = root.ValueKind == JsonValueKind.Null
                 ? null
                 : JsonSerializer.Deserialize<PartyMeta>(root.GetRawText(), FirebaseDatabaseClient.JsonOptions);
+
+            // 隊伍建立時一定寫 meta；整個 meta 變成 null＝隊伍節點已被刪（解散或過期清理）。
+            if (Meta == null)
+                Plugin.PartyService.MarkSessionLost("隊伍已不存在（已解散或過期）");
         }
         else
         {
@@ -730,7 +738,6 @@ public sealed class SyncService
         // 同步更新 PartyService 狀態
         Plugin.PartyService.SetExpiresAt(Meta?.ExpiresAt);
         Plugin.PartyService.SetOrderLocked(Meta?.OrderLocked ?? false);
-        MetaChanged?.Invoke();
     }
 }
 

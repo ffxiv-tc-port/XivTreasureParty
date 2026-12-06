@@ -381,6 +381,13 @@ public sealed class PartyPanel
                 ImGui.SetTooltip($"用 {TreasureListPanel.NormalizeChatCommand(Plugin.Config.TreasureChatCommand)} 送出一行邀請網址");
         }
 
+        if (party.SessionLostReason is { } lost)
+        {
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.4f, 0.4f, 1f), $"{lost}。同步與心跳已停止，按「離開隊伍」清除後再建立或加入。");
+            ImGui.PopTextWrapPos();
+        }
+
         if (party.ExpiresAt is { } exp)
         {
             var remaining = DateTimeOffset.FromUnixTimeMilliseconds(exp) - DateTimeOffset.UtcNow;

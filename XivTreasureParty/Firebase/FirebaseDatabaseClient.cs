@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 
 namespace XivTreasureParty.Firebase;
 
-public sealed class FirebaseDatabaseClient
+public sealed class FirebaseDatabaseClient : IDisposable
 {
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -36,13 +36,15 @@ public sealed class FirebaseDatabaseClient
         return $"{endpoint.DatabaseUrl}/{path.TrimStart('/')}.json?auth={Uri.EscapeDataString(token)}";
     }
 
+    public void Dispose() => _http.Dispose();
+
     public async Task<T?> GetAsync<T>(string path, CancellationToken ct = default)
     {
         var url = await BuildUrlAsync(path, ct).ConfigureAwait(false);
         using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new FirebaseException($"GET {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"GET {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         if (string.IsNullOrWhiteSpace(raw) || raw == "null") return default;
         return JsonSerializer.Deserialize<T>(raw, JsonOptions);
     }
@@ -53,7 +55,7 @@ public sealed class FirebaseDatabaseClient
         using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new FirebaseException($"exists {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"exists {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         return !string.IsNullOrWhiteSpace(raw) && raw != "null";
     }
 
@@ -69,7 +71,7 @@ public sealed class FirebaseDatabaseClient
         if (!resp.IsSuccessStatusCode)
         {
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new FirebaseException($"PUT {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"PUT {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         }
     }
 
@@ -85,7 +87,7 @@ public sealed class FirebaseDatabaseClient
         if (!resp.IsSuccessStatusCode)
         {
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new FirebaseException($"PATCH {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"PATCH {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         }
     }
 
@@ -100,7 +102,7 @@ public sealed class FirebaseDatabaseClient
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new FirebaseException($"POST {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"POST {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         var doc = JsonSerializer.Deserialize<PushResponse>(raw)
                   ?? throw new FirebaseException("push 回應無法解析");
         return doc.Name;
@@ -113,7 +115,7 @@ public sealed class FirebaseDatabaseClient
         if (!resp.IsSuccessStatusCode)
         {
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new FirebaseException($"DELETE {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"DELETE {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         }
     }
 
@@ -128,6 +130,14 @@ public class FirebaseException : Exception
     public FirebaseException(string message) : base(message) { }
 }
 
+/// <summary>REST 請求被伺服器以非 2xx 回應。</summary>
+public sealed class FirebaseHttpException : FirebaseException
+{
+    public int StatusCode { get; }
+
+    public FirebaseHttpException(string message, int statusCode) : base(message) => StatusCode = statusCode;
+}
+
 /// <summary>
 /// 對應網頁版 serverTimestamp() — 寫入時傳 {".sv":"timestamp"}，Firebase 伺服器會替換為實際時間 (ms)。
 /// 為避免 STJ 對 object? 欄位的多型序列化不穩定，直接以靜態 Dictionary 作為寫入值。
@@ -137,23 +147,4 @@ public static class ServerTimestamp
 {
     public static readonly IReadOnlyDictionary<string, string> Instance =
         new Dictionary<string, string> { [".sv"] = "timestamp" };
-}
-
-/// <summary>
-/// 保留相容性 (若未來改用強型別)，現階段不主動掛載到 JsonOptions。
-/// </summary>
-public sealed class ServerTimestampConverter : JsonConverter<IReadOnlyDictionary<string, string>>
-{
-    public override IReadOnlyDictionary<string, string>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        reader.Skip();
-        return null;
-    }
-
-    public override void Write(Utf8JsonWriter writer, IReadOnlyDictionary<string, string> value, JsonSerializerOptions options)
-    {
-        writer.WriteStartObject();
-        foreach (var (k, v) in value) writer.WriteString(k, v);
-        writer.WriteEndObject();
-    }
 }
