@@ -5,7 +5,7 @@ using XivTreasureParty.Firebase;
 namespace XivTreasureParty;
 
 [Serializable]
-public class Configuration : IPluginConfiguration
+public partial class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
 

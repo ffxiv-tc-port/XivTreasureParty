@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
 using XivTreasureParty.Data;
@@ -117,6 +118,17 @@ public sealed class AddTreasurePanel
             ImGui.Spacing();
             ImGui.TextColored(new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f), _status);
         }
+    }
+
+    /// <summary>本區塊隱藏時，自動預選／自動開圖仍開著但讀取功能已停用＝靜默不作用，要看得見。</summary>
+    internal void AppendHiddenAlerts(List<UiAlert> alerts, Configuration cfg)
+    {
+        if (cfg.ShowAddTreasure || Plugin.HuntReader.IsAvailable)
+            return;
+        if (!cfg.AutoCaptureOnDecode && !cfg.AutoOpenMapOnCapture)
+            return;
+        alerts.Add(new UiAlert("讀取藏寶圖功能停用（自動預選與自動開圖不會作用）", new System.Numerics.Vector4(1f, 0.7f, 0.3f, 1f),
+            "遊戲改版後特徵碼對不上或核對不符，要等插件更新。\n\n（「新增藏寶圖」已隱藏，可從「顯示項目」打開。）"));
     }
 
     /// <summary>

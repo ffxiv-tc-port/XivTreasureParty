@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
 using XivTreasureParty.Data;
@@ -33,11 +34,114 @@ public sealed class TreasureListPanel
         _templateBuf = ChatTemplate.Sanitize(Plugin.Config.TreasureChatTemplate);
     }
 
+    private enum Column { Order, Grade, Location, Player, Note, Actions }
+
+    // 每幀重用，不配置。
+    private readonly Column[] _columns = new Column[6];
+
     public void Draw()
     {
+        var cfg = Plugin.Config;
         ImGui.TextUnformatted("藏寶圖清單");
         ImGui.Separator();
 
+        if (cfg.ShowListSettings)
+            DrawSendSettings();
+
+        if (!Plugin.MapLinkAutoConverter.IsAvailable)
+        {
+            ImGui.TextDisabled("收到的座標文字轉地圖連結：停用");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(MapLinkDisabledReason);
+        }
+
+        DrawStatus();
+
+        if (!cfg.ShowRouteBar && !cfg.ShowTreasureTable)
+            return;
+
+        if (!Plugin.PartyService.IsInParty)
+        {
+            ImGui.TextDisabled("加入隊伍後會在此顯示同步的藏寶圖");
+            return;
+        }
+
+        var treasures = Plugin.SyncService.Treasures.Values
+            .OrderBy(t => t.Completed)
+            .ThenBy(t => t.Order)
+            .ToList();
+
+        if (treasures.Count == 0)
+        {
+            ImGui.TextDisabled("清單為空，從左側新增藏寶圖");
+            return;
+        }
+
+        if (cfg.ShowRouteBar)
+            DrawRouteControls(treasures);
+
+        if (cfg.ShowTreasureTable)
+            DrawTable(cfg, treasures);
+    }
+
+    private const string MapLinkDisabledReason = "遊戲改版後特徵碼對不上或核對不符，這項功能先停用（不影響發送）；等插件更新。";
+
+    /// <summary>整欄沒畫時，清單上方那行操作結果（尤其是失敗原因）與停用提示改在視窗上方顯示。</summary>
+    internal void AppendHiddenAlerts(List<UiAlert> alerts, bool paneDrawn)
+    {
+        if (paneDrawn)
+            return;
+        var status = _status;
+        if (status != null && DateTime.UtcNow < status.Until)
+            alerts.Add(new UiAlert(status.Message, status.IsError ? ErrorColor : HintColor, null));
+        if (!Plugin.MapLinkAutoConverter.IsAvailable)
+            alerts.Add(new UiAlert("收到的座標文字轉地圖連結：停用", new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f), MapLinkDisabledReason));
+    }
+
+    private void DrawTable(Configuration cfg, List<Treasure> treasures)
+    {
+        var n = 0;
+        if (cfg.ShowColumnOrder) _columns[n++] = Column.Order;
+        if (cfg.ShowColumnGrade) _columns[n++] = Column.Grade;
+        _columns[n++] = Column.Location;
+        if (cfg.ShowColumnPlayer) _columns[n++] = Column.Player;
+        if (cfg.ShowColumnNote) _columns[n++] = Column.Note;
+        if (cfg.ShowColumnActions) _columns[n++] = Column.Actions;
+
+        if (!ImGui.BeginTable("##treasures", n,
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp))
+            return;
+
+        for (var c = 0; c < n; c++)
+        {
+            switch (_columns[c])
+            {
+                case Column.Order: ImGui.TableSetupColumn("順序", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(40f)); break;
+                case Column.Grade: ImGui.TableSetupColumn("等級", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(60f)); break;
+                case Column.Location: ImGui.TableSetupColumn("地點 / 座標", ImGuiTableColumnFlags.WidthStretch, 2f); break;
+                case Column.Player: ImGui.TableSetupColumn("負責玩家", ImGuiTableColumnFlags.WidthStretch, 1.2f); break;
+                case Column.Note: ImGui.TableSetupColumn("備註", ImGuiTableColumnFlags.WidthStretch, 1.2f); break;
+                case Column.Actions: ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(320f)); break;
+            }
+        }
+        ImGui.TableHeadersRow();
+
+        var navStatus = TreasureNavigator.GetStatus();
+        for (var i = 0; i < treasures.Count; i++)
+        {
+            ImGui.TableNextRow();
+            for (var c = 0; c < n; c++)
+            {
+                ImGui.TableNextColumn();
+                DrawCell(_columns[c], treasures, i, navStatus);
+            }
+        }
+
+        ImGui.EndTable();
+    }
+
+    private void DrawSendSettings()
+    {
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted("發送頻道指令");
         ImGui.SameLine();
@@ -70,73 +174,41 @@ public sealed class TreasureListPanel
             ImGui.SetTooltip("把清單裡尚未完成的藏寶點「全部」畫到 Mappy 的地圖上（不只一個旗標）。\n"
                              + "需要安裝 Mappy；沒裝時這個選項不會有任何作用，原本的『地圖』按鈕照舊。\n"
                              + "標記可以在 Mappy 的設定裡以來源「XivTreasureParty」單獨關掉。");
+    }
 
-        if (!Plugin.MapLinkAutoConverter.IsAvailable)
+    private void DrawCell(Column column, List<Treasure> list, int index, TreasureNavigator.NavStatus navStatus)
+    {
+        var t = list[index];
+        switch (column)
         {
-            ImGui.TextDisabled("收到的座標文字轉地圖連結：停用");
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("遊戲改版後特徵碼對不上或核對不符，這項功能先停用（不影響發送）；等插件更新。");
-        }
-
-        DrawStatus();
-
-        if (!Plugin.PartyService.IsInParty)
-        {
-            ImGui.TextDisabled("加入隊伍後會在此顯示同步的藏寶圖");
-            return;
-        }
-
-        var treasures = Plugin.SyncService.Treasures.Values
-            .OrderBy(t => t.Completed)
-            .ThenBy(t => t.Order)
-            .ToList();
-
-        if (treasures.Count == 0)
-        {
-            ImGui.TextDisabled("清單為空，從左側新增藏寶圖");
-            return;
-        }
-
-        DrawRouteControls(treasures);
-
-        if (ImGui.BeginTable("##treasures", 6,
-            ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp))
-        {
-            ImGui.TableSetupColumn("順序", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(40f));
-            ImGui.TableSetupColumn("等級", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(60f));
-            ImGui.TableSetupColumn("地點 / 座標", ImGuiTableColumnFlags.WidthStretch, 2f);
-            ImGui.TableSetupColumn("負責玩家", ImGuiTableColumnFlags.WidthStretch, 1.2f);
-            ImGui.TableSetupColumn("備註", ImGuiTableColumnFlags.WidthStretch, 1.2f);
-            ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(320f));
-            ImGui.TableHeadersRow();
-
-            for (var i = 0; i < treasures.Count; i++)
-                DrawRow(treasures, i);
-
-            ImGui.EndTable();
+            case Column.Order: DrawOrderCell(t, navStatus); break;
+            case Column.Grade: DrawGradeCell(t); break;
+            case Column.Location: DrawLocationCell(t); break;
+            case Column.Player: DrawPlayerCell(t); break;
+            case Column.Note: DrawNoteCell(t); break;
+            case Column.Actions: DrawActionsCell(list, index, navStatus); break;
         }
     }
 
-    private void DrawRow(System.Collections.Generic.List<Treasure> list, int index)
+    private static void DrawOrderCell(Treasure t, TreasureNavigator.NavStatus navStatus)
     {
-        var t = list[index];
-        var navStatus = TreasureNavigator.GetStatus();
-        ImGui.TableNextRow();
-
-        ImGui.TableNextColumn();
         var navigatingHere = navStatus.Busy == true && TreasureNavigator.NavigatingKey == t.FirebaseKey;
         ImGui.TextUnformatted(navigatingHere ? "→" + t.Order : t.Order.ToString());
         if (navigatingHere && ImGui.IsItemHovered())
             ImGui.SetTooltip("Lifestream 正在前往這一筆");
+    }
 
-        ImGui.TableNextColumn();
+    private static void DrawGradeCell(Treasure t)
+    {
         var grade = GradeData.GetByItemId(t.GradeItemId);
         if (t.Completed)
             ImGui.TextDisabled(grade?.Grade ?? $"#{t.GradeItemId}");
         else
             ImGui.TextUnformatted(grade?.Grade ?? $"#{t.GradeItemId}");
+    }
 
-        ImGui.TableNextColumn();
+    private static void DrawLocationCell(Treasure t)
+    {
         var line1 = MapData.GetMapName(t.MapId);
         var line2 = $"X: {t.Coords.X:0.0}  Y: {t.Coords.Y:0.0}";
         if (t.Completed)
@@ -151,8 +223,10 @@ public sealed class TreasureListPanel
             ImGui.TextUnformatted(line1);
             ImGui.TextUnformatted(line2);
         }
+    }
 
-        ImGui.TableNextColumn();
+    private void DrawPlayerCell(Treasure t)
+    {
         if (_editingKey == t.FirebaseKey && _editMode == 2)
         {
             if (_editJustStarted) { ImGui.SetKeyboardFocusHere(); _editJustStarted = false; }
@@ -176,8 +250,10 @@ public sealed class TreasureListPanel
                 _editJustStarted = true;
             }
         }
+    }
 
-        ImGui.TableNextColumn();
+    private void DrawNoteCell(Treasure t)
+    {
         if (_editingKey == t.FirebaseKey && _editMode == 1)
         {
             if (_editJustStarted) { ImGui.SetKeyboardFocusHere(); _editJustStarted = false; }
@@ -201,8 +277,11 @@ public sealed class TreasureListPanel
                 _editJustStarted = true;
             }
         }
+    }
 
-        ImGui.TableNextColumn();
+    private void DrawActionsCell(List<Treasure> list, int index, TreasureNavigator.NavStatus navStatus)
+    {
+        var t = list[index];
         var canModifyOrder = Plugin.PartyService.CanModifyOrder();
         var orderBusy = _orderInFlight;
 

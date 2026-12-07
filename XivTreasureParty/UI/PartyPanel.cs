@@ -56,8 +56,12 @@ public sealed class PartyPanel
             _joinCodeBuf = "";
         }
 
-        DrawConnectionRow();
-        ImGui.Separator();
+        var cfg = Plugin.Config;
+        if (cfg.ShowConnectionRow)
+        {
+            DrawConnectionRow();
+            ImGui.Separator();
+        }
 
         if (_nicknameBuf.Length == 0)
         {
@@ -69,35 +73,41 @@ public sealed class PartyPanel
                            ?? "";
         }
 
-        ImGui.TextUnformatted("我的暱稱");
-        ImGui.SetNextItemWidth(-1);
-        if (ImGui.InputText("##nickname", ref _nicknameBuf, 32))
+        if (cfg.ShowNicknameRow)
         {
-            Plugin.Config.SetNickname(kind, _nicknameBuf);
-            Plugin.Config.Save();
-        }
-        if (kind == BackendKind.Custom && _nicknameBuf.Length == 0)
-            ImGui.TextDisabled("臨時伺服器不自動帶角色名；留空會用「玩家xxxx」。");
-
-        if (party.IsInParty && _nicknameBuf != party.Nickname)
-        {
-            ImGui.SameLine();
-            if (ImGui.Button("套用暱稱"))
+            ImGui.TextUnformatted("我的暱稱");
+            ImGui.SetNextItemWidth(-1);
+            if (ImGui.InputText("##nickname", ref _nicknameBuf, 32))
             {
-                RunAsync(() => party.UpdateNicknameAsync(_nicknameBuf),
-                    "已更新暱稱");
+                Plugin.Config.SetNickname(kind, _nicknameBuf);
+                Plugin.Config.Save();
             }
-        }
+            if (kind == BackendKind.Custom && _nicknameBuf.Length == 0)
+                ImGui.TextDisabled("臨時伺服器不自動帶角色名；留空會用「玩家xxxx」。");
 
-        ImGui.Separator();
+            if (party.IsInParty && _nicknameBuf != party.Nickname)
+            {
+                ImGui.SameLine();
+                if (ImGui.Button("套用暱稱"))
+                {
+                    RunAsync(() => party.UpdateNicknameAsync(_nicknameBuf),
+                        "已更新暱稱");
+                }
+            }
+
+            ImGui.Separator();
+        }
 
         if (!party.IsInParty)
         {
-            DrawNotInParty();
+            if (cfg.ShowPartySection)
+                DrawNotInParty();
+            else if (cfg.ShowMemberList)
+                ImGui.TextDisabled("成員清單：尚未加入隊伍");
         }
         else
         {
-            DrawInParty();
+            DrawInParty(cfg.ShowPartySection, cfg.ShowMemberList);
         }
 
         if (!string.IsNullOrEmpty(_statusMessage) && DateTime.UtcNow < _statusUntil)
@@ -109,8 +119,47 @@ public sealed class PartyPanel
         }
 
         ImGui.Spacing();
-        DrawAdvanced();
+        if (cfg.ShowAdvancedSection)
+            DrawAdvanced();
         DrawPopups();
+    }
+
+    /// <summary>
+    /// 所屬區塊被隱藏時仍要看得見的問題（同步斷線、隊伍不能用、自動重新加入失敗、操作失敗）。
+    /// 只報「有沒有問題」，原因放 tooltip；區塊顯示時這裡不重複。
+    /// </summary>
+    internal void AppendHiddenAlerts(List<UiAlert> alerts, Configuration cfg, bool paneDrawn)
+    {
+        var party = Plugin.PartyService;
+        var inParty = party.IsInParty;
+        const string reopen = "\n\n（這一區已隱藏，可從「顯示項目」打開。）";
+
+        if (!(paneDrawn && cfg.ShowConnectionRow) && inParty)
+        {
+            var info = Plugin.SyncService.GetConnectionInfo();
+            var healthy = info.State == StreamConnectionState.Connected && info.LastEventUtc != null;
+            if (!healthy)
+            {
+                var (label, color) = DescribeConnection(info, inParty);
+                alerts.Add(new UiAlert("● 同步：" + label, color, BuildConnectionTooltip(info, inParty, Plugin.Backend.Current) + reopen));
+            }
+        }
+
+        if (!(paneDrawn && cfg.ShowPartySection))
+        {
+            if (inParty && party.SessionLostReason is { } lost)
+                alerts.Add(new UiAlert($"{lost}。同步與心跳已停止。", ErrorColor, "按「離開隊伍」清除後再建立或加入。" + reopen));
+            if (inParty && party.ExpiresAt is { } exp && DateTimeOffset.FromUnixTimeMilliseconds(exp) <= DateTimeOffset.UtcNow)
+                alerts.Add(new UiAlert("隊伍已過期", ErrorColor, null));
+            if (!inParty && Plugin.AutoRejoinError is { } rejoinError)
+                alerts.Add(new UiAlert(rejoinError, ErrorColor, null));
+            if (Plugin.AutoRejoinInProgress)
+                alerts.Add(new UiAlert("正在自動重新加入上次的隊伍…", new System.Numerics.Vector4(1f, 0.85f, 0.35f, 1f), null));
+        }
+
+        // 面板整塊沒畫時，按鈕操作的結果（尤其是失敗原因）改在這裡顯示。
+        if (!paneDrawn && !string.IsNullOrEmpty(_statusMessage) && DateTime.UtcNow < _statusUntil)
+            alerts.Add(new UiAlert(_statusMessage, _statusIsError ? ErrorColor : new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f), null));
     }
 
     /// <summary>
@@ -337,13 +386,23 @@ public sealed class PartyPanel
         Plugin.AutoRejoinError = null;
     }
 
-    private void DrawInParty()
+    private void DrawInParty(bool showInfo, bool showMembers)
     {
         var party = Plugin.PartyService;
         var sync = Plugin.SyncService;
         var endpoint = Plugin.Backend.Current;
         var custom = endpoint.Kind == BackendKind.Custom;
 
+        if (showInfo)
+            DrawPartyHeader(party, endpoint, custom);
+        if (showMembers)
+            DrawMembers(party, sync);
+        if (showInfo)
+            DrawPartyActions(party, sync, custom);
+    }
+
+    private void DrawPartyHeader(PartyService party, BackendEndpoint endpoint, bool custom)
+    {
         ImGui.TextUnformatted("隊伍代碼");
         ImGui.SameLine();
         ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.9f, 0.3f, 1f));
@@ -396,12 +455,19 @@ public sealed class PartyPanel
             else
                 ImGui.TextUnformatted("隊伍已過期");
         }
+    }
 
+    private static void DrawMembers(PartyService party, SyncService sync)
+    {
         ImGui.Spacing();
         ImGui.TextUnformatted(party.MemberLimit is { } limit
             ? $"成員 ({sync.Members.Count}/{limit})"
             : $"成員 ({sync.Members.Count})");
-        if (ImGui.BeginChild("##members", new System.Numerics.Vector2(0, UiScale.Px(120)), true))
+        var cfg = Plugin.Config;
+        var minHeight = UiScale.Px(MemberListMinDesign);
+        var height = UiScale.Px(LayoutMath.ClampDesign(cfg.MemberListHeight, MemberListMinDesign, MemberListMaxDesign, Configuration.DefaultMemberListHeight));
+        var top = ImGui.GetCursorScreenPos().Y;
+        if (ImGui.BeginChild("##members", new System.Numerics.Vector2(0, height), true))
         {
             foreach (var (uid, member) in sync.Members.OrderByDescending(kv => kv.Value.IsLeader == true).ThenBy(kv => kv.Value.Nickname))
             {
@@ -418,6 +484,31 @@ public sealed class PartyPanel
         }
         ImGui.EndChild();
 
+        // 拖拉條放在清單下緣的間距裡（前後各退一個間距）。
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        var bar = LayoutMath.BarThickness(spacing, UiScale.Px(6f));
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() - spacing);
+        var drag = Splitter.Draw("##split-members", new System.Numerics.Vector2(MathF.Max(LayoutMath.MinPane, ImGui.GetContentRegionAvail().X), bar), vertical: false, alwaysLine: false);
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() - spacing);
+        if (drag.ResetRequested)
+        {
+            cfg.MemberListHeight = Configuration.DefaultMemberListHeight;
+            cfg.Save();
+        }
+        else if (drag.Dragging)
+        {
+            var px = MathF.Max(minHeight, drag.MousePos.Y - top - bar * 0.5f);
+            cfg.MemberListHeight = LayoutMath.ClampDesign(LayoutMath.ToDesign(px, UiScale.Px(1f)), MemberListMinDesign, MemberListMaxDesign, Configuration.DefaultMemberListHeight);
+        }
+        if (drag.Released)
+            cfg.Save();
+    }
+
+    private const float MemberListMinDesign = 40f;
+    private const float MemberListMaxDesign = 800f;
+
+    private void DrawPartyActions(PartyService party, SyncService sync, bool custom)
+    {
         var canOptimize = party.CanModifyOrder() && sync.Treasures.Count > 1;
         if (!canOptimize) ImGui.BeginDisabled();
         if (ImGui.Button("優化路線") && !_busy)
