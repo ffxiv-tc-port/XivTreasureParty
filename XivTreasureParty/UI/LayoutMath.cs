@@ -61,6 +61,20 @@ internal static class LayoutMath
         return Clamp(float.IsFinite(newTop) ? newTop : minTop, content, minTop, minBottom);
     }
 
+    /// <summary>
+    /// 主視窗最小尺寸：寬＝外框＋顯示中的欄最小寬（兩欄都顯示再加拖拉條），兩欄都藏時用右欄最小寬放提示與按鈕；
+    /// 高＝外框（標題列、選單列、警示列、內距）＋區塊最小高。兩者都 ≥ <see cref="MinPane"/>。
+    /// </summary>
+    public static (float Width, float Height) MinWindow(bool showLeft, bool showRight, float minLeft, float minRight, float gap, float chromeW, float chromeH, float minPaneH)
+    {
+        var panes = showLeft && showRight ? Sanitize(minLeft) + Sanitize(gap) + Sanitize(minRight)
+            : showLeft ? Sanitize(minLeft)
+            : Sanitize(minRight);
+        var w = Sanitize(chromeW) + panes;
+        var h = Sanitize(chromeH) + Sanitize(minPaneH);
+        return (MathF.Max(MinPane, float.IsFinite(w) ? w : MinPane), MathF.Max(MinPane, float.IsFinite(h) ? h : MinPane));
+    }
+
     /// <summary>單一可拖高度（例如成員清單）：設計像素夾在 [min, max]；存的值損毀時用 <paramref name="fallback"/>。</summary>
     public static float ClampDesign(float stored, float min, float max, float fallback)
     {

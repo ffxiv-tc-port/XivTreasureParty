@@ -31,7 +31,9 @@ public sealed class PluginWindow
         if (!IsOpen) return;
 
         ImGui.SetNextWindowSize(UiScale.Px(820, 540), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowSizeConstraints(UiScale.Px(640, 420), UiScale.Px(1600, 1200));
+        var max = UiScale.Px(1600, 1200);
+        var min = MinWindowSize(Plugin.Config);
+        ImGui.SetNextWindowSizeConstraints(new Vector2(MathF.Min(min.X, max.X), MathF.Min(min.Y, max.Y)), max);
 
         var open = IsOpen;
         if (!ImGui.Begin("XIV 藏寶圖工具小幫手", ref open, ImGuiWindowFlags.MenuBar))
@@ -83,15 +85,34 @@ public sealed class PluginWindow
         }
     }
 
+    private const float MinLeftDesign = 160f;
+    private const float MinRightDesign = 200f;
+    // 區塊最小高：夠放清單標題、一列按鈕和一兩行內容，其餘交給子視窗捲軸。
+    private const float MinPaneHeightDesign = 150f;
+
+    /// <summary>跟著目前顯示的欄算；警示列行數用上一幀的（警示在 Begin 之後才收集）。</summary>
+    private Vector2 MinWindowSize(Configuration cfg)
+    {
+        var style = ImGui.GetStyle();
+        var titleAndMenu = 2f * ImGui.GetFrameHeight();
+        var alerts = _alerts.Count * ImGui.GetTextLineHeightWithSpacing();
+        var (w, h) = LayoutMath.MinWindow(cfg.AnyLeftSection(), cfg.AnyRightSection(),
+            UiScale.Px(MinLeftDesign), UiScale.Px(MinRightDesign), ColumnGap(style),
+            2f * style.WindowPadding.X, titleAndMenu + alerts + 2f * style.WindowPadding.Y, UiScale.Px(MinPaneHeightDesign));
+        return new Vector2(w, h);
+    }
+
+    private static float ColumnGap(ImGuiStylePtr style) => LayoutMath.BarThickness(style.ItemSpacing.X, UiScale.Px(4f));
+
     private void DrawTwoColumns(Configuration cfg)
     {
         var style = ImGui.GetStyle();
         var avail = ImGui.GetContentRegionAvail();
         // 拖拉條佔掉原本兩欄之間的間距，預設寬度和舊版一樣；判定區再往兩邊子視窗伸進去蓋住它們的邊框。
-        var gap = LayoutMath.BarThickness(style.ItemSpacing.X, UiScale.Px(4f));
+        var gap = ColumnGap(style);
         var ext = LayoutMath.HitExtend(UiScale.Px(4f), style.WindowPadding.X);
-        var minLeft = UiScale.Px(160f);
-        var minRight = UiScale.Px(200f);
+        var minLeft = UiScale.Px(MinLeftDesign);
+        var minRight = UiScale.Px(MinRightDesign);
         var (leftWidth, _) = LayoutMath.SplitColumns(avail.X, gap, cfg.LeftColumnRatio, UiScale.Px(260f), minLeft, minRight);
         var origin = ImGui.GetCursorScreenPos();
 
@@ -142,8 +163,8 @@ public sealed class PluginWindow
         var style = ImGui.GetStyle();
         var avail = ImGui.GetContentRegionAvail();
         var bar = LayoutMath.BarThickness(style.ItemSpacing.Y * 2f + 1f, UiScale.Px(6f));
-        var minTop = UiScale.Px(60f);
-        var minBottom = UiScale.Px(60f);
+        var minTop = UiScale.Px(30f);
+        var minBottom = UiScale.Px(30f);
         var userTop = LayoutMath.IsAuto(cfg.LeftTopHeight) ? 0f : UiScale.Px(cfg.LeftTopHeight);
         var (top, bottom) = LayoutMath.SplitRows(avail.Y, bar, userTop, _partyNaturalHeight, minTop, minBottom);
 

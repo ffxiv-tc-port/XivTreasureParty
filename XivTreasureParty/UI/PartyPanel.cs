@@ -515,7 +515,7 @@ public sealed class PartyPanel
     // 成員清單拖拉起點（像素）：按下那一幀記下，之後＝起點＋滑鼠位移。
     private float _dragStartMembers;
 
-    private const float MemberListMinDesign = 40f;
+    private const float MemberListMinDesign = 24f;
     private const float MemberListMaxDesign = 800f;
 
     private void DrawPartyActions(PartyService party, SyncService sync, bool custom)
