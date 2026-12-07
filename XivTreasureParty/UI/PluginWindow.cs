@@ -22,6 +22,10 @@ public sealed class PluginWindow
     // 左欄上塊上一幀量到的內容高度（像素）；自動分割用，0＝還沒量過。
     private float _partyNaturalHeight;
 
+    // 拖拉起點（像素）：按下那一幀記下，之後＝起點＋滑鼠位移。
+    private float _dragStartLeft;
+    private float _dragStartTop;
+
     public void Draw()
     {
         if (!IsOpen) return;
@@ -81,9 +85,11 @@ public sealed class PluginWindow
 
     private void DrawTwoColumns(Configuration cfg)
     {
+        var style = ImGui.GetStyle();
         var avail = ImGui.GetContentRegionAvail();
-        // 拖拉條佔掉原本兩欄之間的間距，預設寬度和舊版一樣。
-        var gap = LayoutMath.BarThickness(ImGui.GetStyle().ItemSpacing.X, UiScale.Px(4f));
+        // 拖拉條佔掉原本兩欄之間的間距，預設寬度和舊版一樣；判定區再往兩邊子視窗伸進去蓋住它們的邊框。
+        var gap = LayoutMath.BarThickness(style.ItemSpacing.X, UiScale.Px(4f));
+        var ext = LayoutMath.HitExtend(UiScale.Px(4f), style.WindowPadding.X);
         var minLeft = UiScale.Px(160f);
         var minRight = UiScale.Px(200f);
         var (leftWidth, _) = LayoutMath.SplitColumns(avail.X, gap, cfg.LeftColumnRatio, UiScale.Px(260f), minLeft, minRight);
@@ -93,23 +99,31 @@ public sealed class PluginWindow
             DrawLeftColumn(cfg);
         ImGui.EndChild();
 
-        ImGui.SameLine(0, 0);
-        var bar = Splitter.Draw("##split-columns", new Vector2(gap, MathF.Max(LayoutMath.MinPane, avail.Y)), vertical: true, alwaysLine: false);
+        var bar = Splitter.Draw("##split-columns",
+            new Vector2(origin.X + leftWidth - ext, origin.Y),
+            new Vector2(gap + 2f * ext, MathF.Max(LayoutMath.MinPane, avail.Y)),
+            vertical: true, lineAt: origin.X + leftWidth + gap * 0.5f, Splitter.Look.Handle);
+        if (bar.Activated)
+            _dragStartLeft = leftWidth;
         if (bar.ResetRequested)
-        {
             cfg.LeftColumnRatio = 0f;
-            cfg.Save();
-        }
         else if (bar.Dragging)
-            cfg.LeftColumnRatio = LayoutMath.RatioFromLeft(bar.MousePos.X - origin.X - gap * 0.5f, avail.X, gap, minLeft, minRight, cfg.LeftColumnRatio);
-        if (bar.Released)
+            cfg.LeftColumnRatio = LayoutMath.RatioFromLeft(_dragStartLeft + bar.DragDelta, avail.X, gap, minLeft, minRight, cfg.LeftColumnRatio);
+        if (bar.Released || bar.ResetRequested)
+        {
             cfg.Save();
+            Plugin.Log.Information($"[版面] 左右分割{(bar.ResetRequested ? "還原預設" : "放開存檔")}：左欄比例 {DescribeRatio(cfg.LeftColumnRatio)}");
+        }
 
-        ImGui.SameLine(0, 0);
+        ImGui.SetCursorScreenPos(new Vector2(origin.X + leftWidth + gap, origin.Y));
         if (ImGui.BeginChild("##right", Vector2.Zero, true))
             _listPanel.Draw();
         ImGui.EndChild();
     }
+
+    private static string DescribeRatio(float ratio) => LayoutMath.IsAuto(ratio) ? "自動" : ratio.ToString("0.000");
+
+    private static string DescribeDesignPx(float px) => LayoutMath.IsAuto(px) ? "自動" : px.ToString("0");
 
     private void DrawLeftColumn(Configuration cfg)
     {
@@ -132,7 +146,6 @@ public sealed class PluginWindow
         var minBottom = UiScale.Px(60f);
         var userTop = LayoutMath.IsAuto(cfg.LeftTopHeight) ? 0f : UiScale.Px(cfg.LeftTopHeight);
         var (top, bottom) = LayoutMath.SplitRows(avail.Y, bar, userTop, _partyNaturalHeight, minTop, minBottom);
-        var origin = ImGui.GetCursorScreenPos();
 
         if (ImGui.BeginChild("##left-party", new Vector2(0, top), false))
         {
@@ -142,20 +155,24 @@ public sealed class PluginWindow
         ImGui.EndChild();
 
         ImGui.SetCursorPosY(ImGui.GetCursorPosY() - style.ItemSpacing.Y);
-        var drag = Splitter.Draw("##split-left", new Vector2(MathF.Max(LayoutMath.MinPane, avail.X), bar), vertical: false, alwaysLine: true);
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() - style.ItemSpacing.Y);
+        var barMin = ImGui.GetCursorScreenPos();
+        var drag = Splitter.Draw("##split-left", barMin, new Vector2(MathF.Max(LayoutMath.MinPane, avail.X), bar),
+            vertical: false, lineAt: barMin.Y + bar * 0.5f, Splitter.Look.FullLine);
+        ImGui.SetCursorScreenPos(new Vector2(barMin.X, barMin.Y + bar));
+        if (drag.Activated)
+            _dragStartTop = top;
         if (drag.ResetRequested)
-        {
             cfg.LeftTopHeight = 0f;
-            cfg.Save();
-        }
         else if (drag.Dragging)
         {
-            var newTop = LayoutMath.TopFromDrag(drag.MousePos.Y - origin.Y - bar * 0.5f, avail.Y, bar, minTop, minBottom);
+            var newTop = LayoutMath.TopFromDrag(_dragStartTop + drag.DragDelta, avail.Y, bar, minTop, minBottom);
             cfg.LeftTopHeight = LayoutMath.ToDesign(newTop, UiScale.Px(1f));
         }
-        if (drag.Released)
+        if (drag.Released || drag.ResetRequested)
+        {
             cfg.Save();
+            Plugin.Log.Information($"[版面] 左欄上下分割{(drag.ResetRequested ? "還原預設" : "放開存檔")}：上塊高度 {DescribeDesignPx(cfg.LeftTopHeight)}");
+        }
 
         if (ImGui.BeginChild("##left-add", new Vector2(0, bottom), false))
             AddPanel.Draw();
@@ -196,6 +213,22 @@ public sealed class PluginWindow
                 changed |= Toggle("備註", cfg.ShowColumnNote, v => cfg.ShowColumnNote = v);
                 changed |= Toggle("操作", cfg.ShowColumnActions, v => cfg.ShowColumnActions = v);
                 ImGui.TextDisabled("地點 / 座標一律顯示");
+                ImGui.Separator();
+                if (ImGui.MenuItem("欄寬還原預設"))
+                    _listPanel.ResetColumnWidths(cfg);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("地點 / 座標、負責玩家、備註三欄的寬度回到預設。\n欄寬是拖清單標題列上的直線調整的。");
+                ImGui.EndMenu();
+            }
+            if (ImGui.BeginMenu("操作按鈕"))
+            {
+                changed |= Toggle("完成／取消", cfg.ShowActionComplete, v => cfg.ShowActionComplete = v);
+                changed |= Toggle("↑ ↓（調整順序）", cfg.ShowActionMove, v => cfg.ShowActionMove = v);
+                changed |= Toggle("地圖（開地圖並設旗標）", cfg.ShowActionMap, v => cfg.ShowActionMap = v);
+                changed |= Toggle("前往（Lifestream）", cfg.ShowActionNavigate, v => cfg.ShowActionNavigate = v);
+                changed |= Toggle("發送（送到頻道）", cfg.ShowActionSend, v => cfg.ShowActionSend = v);
+                changed |= Toggle("刪除", cfg.ShowActionDelete, v => cfg.ShowActionDelete = v);
+                ImGui.TextDisabled("全部關掉時「操作」欄整欄不顯示");
                 ImGui.EndMenu();
             }
             ImGui.Separator();

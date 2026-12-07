@@ -77,6 +77,12 @@ internal static class LayoutMath
     public static float BarThickness(float natural, float minHit) => MathF.Max(MinPane, MathF.Max(Sanitize(natural), Sanitize(minHit)));
 
     /// <summary>
+    /// 判定區往相鄰子視窗裡伸多少（蓋住它的邊框）：想要 <paramref name="wanted"/>，
+    /// 但不超過子視窗內距的一半，免得蓋到子視窗裡的第一個項目；結果 ≥ 0。
+    /// </summary>
+    public static float HitExtend(float wanted, float childPadding) => MathF.Min(Sanitize(wanted), Sanitize(childPadding) * 0.5f);
+
+    /// <summary>
     /// 把 <paramref name="desired"/> 夾在 [minA, content－minB]；兩個最小值加起來放不下時按最小值比例分，
     /// 結果一律落在 [1, content－1]（content 太小時為 1）。
     /// </summary>

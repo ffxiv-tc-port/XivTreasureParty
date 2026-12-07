@@ -39,6 +39,27 @@ public sealed class TreasureListPanel
     // 每幀重用，不配置。
     private readonly Column[] _columns = new Column[6];
 
+    // 可拖的三欄（地點 / 座標、負責玩家、備註）：量到的寬、對應欄、預設權重，每幀重用。
+    private readonly float[] _stretchWidths = new float[3];
+    private readonly Column[] _stretchColumns = new Column[3];
+    private readonly float[] _stretchDefaults = new float[3];
+    private readonly float[] _stretchWeights = new float[3];
+    private readonly ColumnResizeWatcher _resizeWatcher = new();
+
+    // 表格 ID 換了 ImGui 才會重新初始化（才會讀我們給的初始欄寬）；載入一次一個 salt，熱重載後不沿用上次留在 ImGui 裡的欄寬。
+    private static readonly int TableSalt = Environment.TickCount;
+    private int _tableGeneration;
+    private int _tableKey = int.MinValue;
+    private string _tableId = "##treasures";
+
+    // 「操作」欄寬的快取：按鈕組合或字級變了才重量。
+    private (ActionButtons Buttons, float FontSize) _actionsWidthKey = (ActionButtons.None, -1f);
+    private float _actionsWidth;
+
+    private const float DefaultWeightLocation = 2f;
+    private const float DefaultWeightPlayer = 1.2f;
+    private const float DefaultWeightNote = 1.2f;
+
     public void Draw()
     {
         var cfg = Plugin.Config;
@@ -100,28 +121,42 @@ public sealed class TreasureListPanel
 
     private void DrawTable(Configuration cfg, List<Treasure> treasures)
     {
+        var buttons = cfg.ActionButtonMask();
         var n = 0;
         if (cfg.ShowColumnOrder) _columns[n++] = Column.Order;
         if (cfg.ShowColumnGrade) _columns[n++] = Column.Grade;
         _columns[n++] = Column.Location;
         if (cfg.ShowColumnPlayer) _columns[n++] = Column.Player;
         if (cfg.ShowColumnNote) _columns[n++] = Column.Note;
-        if (cfg.ShowColumnActions) _columns[n++] = Column.Actions;
+        if (ListLayout.ActionsColumnVisible(cfg.ShowColumnActions, buttons)) _columns[n++] = Column.Actions;
 
-        if (!ImGui.BeginTable("##treasures", n,
-                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp))
+        var fontSize = ImGui.GetFontSize();
+        var key = TableKey(n, fontSize);
+        if (key != _tableKey)
+        {
+            _tableKey = key;
+            _tableId = $"##treasures-{key:x8}";
+        }
+
+        // 欄寬自己存在設定檔（放開滑鼠才存），不進 ImGui 的 ini。
+        var tableWidth = ImGui.GetContentRegionAvail().X;
+        if (!ImGui.BeginTable(_tableId, n,
+                ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp
+                | ImGuiTableFlags.Resizable | ImGuiTableFlags.NoSavedSettings
+                | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.NoBordersInBodyUntilResize))
             return;
 
+        var m = 0;
         for (var c = 0; c < n; c++)
         {
             switch (_columns[c])
             {
-                case Column.Order: ImGui.TableSetupColumn("順序", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(40f)); break;
-                case Column.Grade: ImGui.TableSetupColumn("等級", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(60f)); break;
-                case Column.Location: ImGui.TableSetupColumn("地點 / 座標", ImGuiTableColumnFlags.WidthStretch, 2f); break;
-                case Column.Player: ImGui.TableSetupColumn("負責玩家", ImGuiTableColumnFlags.WidthStretch, 1.2f); break;
-                case Column.Note: ImGui.TableSetupColumn("備註", ImGuiTableColumnFlags.WidthStretch, 1.2f); break;
-                case Column.Actions: ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, UiScale.Px(320f)); break;
+                case Column.Order: ImGui.TableSetupColumn("順序", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoResize, UiScale.Px(40f)); break;
+                case Column.Grade: ImGui.TableSetupColumn("等級", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoResize, UiScale.Px(60f)); break;
+                case Column.Location: SetupStretch("地點 / 座標", Column.Location, cfg.ColumnWeightLocation, DefaultWeightLocation, ref m); break;
+                case Column.Player: SetupStretch("負責玩家", Column.Player, cfg.ColumnWeightPlayer, DefaultWeightPlayer, ref m); break;
+                case Column.Note: SetupStretch("備註", Column.Note, cfg.ColumnWeightNote, DefaultWeightNote, ref m); break;
+                case Column.Actions: ImGui.TableSetupColumn("操作", ImGuiTableColumnFlags.WidthFixed, ActionsWidth(buttons, fontSize)); break;
             }
         }
         ImGui.TableHeadersRow();
@@ -130,14 +165,100 @@ public sealed class TreasureListPanel
         for (var i = 0; i < treasures.Count; i++)
         {
             ImGui.TableNextRow();
+            var si = 0;
             for (var c = 0; c < n; c++)
             {
                 ImGui.TableNextColumn();
-                DrawCell(_columns[c], treasures, i, navStatus);
+                if (i == 0 && si < m && _columns[c] == _stretchColumns[si])
+                    _stretchWidths[si++] = ImGui.GetContentRegionAvail().X;
+                DrawCell(_columns[c], treasures, i, navStatus, buttons);
             }
         }
 
         ImGui.EndTable();
+
+        // EndTable 之後最後一個項目＝整個表格的外框。
+        var inTable = ImGui.IsMouseHoveringRect(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), false);
+        if (_resizeWatcher.Update(_stretchWidths.AsSpan(0, m), key, tableWidth,
+                ImGui.IsMouseClicked(ImGuiMouseButton.Left), inTable,
+                ImGui.IsMouseDown(ImGuiMouseButton.Left), ImGui.IsMouseReleased(ImGuiMouseButton.Left)))
+            SaveColumnWeights(cfg, m);
+    }
+
+    private void SetupStretch(string label, Column column, float stored, float fallback, ref int m)
+    {
+        ImGui.TableSetupColumn(label, ImGuiTableColumnFlags.WidthStretch, ListLayout.InitWeight(stored, fallback));
+        _stretchColumns[m] = column;
+        _stretchDefaults[m] = fallback;
+        _stretchWidths[m] = 0f;
+        m++;
+    }
+
+    private int TableKey(int n, float fontSize)
+    {
+        Span<int> cols = stackalloc int[6];
+        for (var c = 0; c < n; c++)
+            cols[c] = (int)_columns[c];
+        return ListLayout.TableKey(TableSalt, _tableGeneration, fontSize, cols[..n]);
+    }
+
+    private void SaveColumnWeights(Configuration cfg, int m)
+    {
+        if (!ListLayout.TryWeightsFromWidths(_stretchWidths.AsSpan(0, m), _stretchDefaults.AsSpan(0, m), _stretchWeights))
+            return;
+        var sb = new System.Text.StringBuilder("[版面] 清單欄寬放開存檔：");
+        for (var i = 0; i < m; i++)
+        {
+            var w = _stretchWeights[i];
+            switch (_stretchColumns[i])
+            {
+                case Column.Location: cfg.ColumnWeightLocation = w; sb.Append("地點 "); break;
+                case Column.Player: cfg.ColumnWeightPlayer = w; sb.Append("負責玩家 "); break;
+                case Column.Note: cfg.ColumnWeightNote = w; sb.Append("備註 "); break;
+            }
+            sb.Append(w.ToString("0.00")).Append(i + 1 < m ? "、" : "");
+        }
+        cfg.Save();
+        Plugin.Log.Information(sb.ToString());
+    }
+
+    /// <summary>可拖三欄回到預設權重；換一個表格 ID 讓 ImGui 重新初始化。</summary>
+    internal void ResetColumnWidths(Configuration cfg)
+    {
+        cfg.ResetColumnWeights();
+        cfg.Save();
+        _tableGeneration++;
+        _resizeWatcher.Forget();
+        Plugin.Log.Information("[版面] 清單欄寬還原預設");
+    }
+
+    /// <summary>全部按鈕都顯示時＝舊版的 320（依字級）；只顯示部分時按按鈕實際寬度等比縮。</summary>
+    private float ActionsWidth(ActionButtons buttons, float fontSize)
+    {
+        if (_actionsWidthKey == (buttons, fontSize))
+            return _actionsWidth;
+        _actionsWidthKey = (buttons, fontSize);
+        _actionsWidth = ListLayout.ActionsColumnWidth(UiScale.Px(320f), ButtonsNaturalWidth(ActionButtons.All), ButtonsNaturalWidth(buttons));
+        return _actionsWidth;
+    }
+
+    private static float ButtonsNaturalWidth(ActionButtons buttons)
+    {
+        var style = ImGui.GetStyle();
+        float total = 0f;
+        var count = 0;
+        void Add(string label)
+        {
+            total += ImGui.CalcTextSize(label).X + style.FramePadding.X * 2f;
+            count++;
+        }
+        if ((buttons & ActionButtons.Complete) != 0) Add("取消");
+        if ((buttons & ActionButtons.Move) != 0) { Add("↑"); Add("↓"); }
+        if ((buttons & ActionButtons.Map) != 0) Add("地圖");
+        if ((buttons & ActionButtons.Navigate) != 0) Add("前往");
+        if ((buttons & ActionButtons.Send) != 0) Add("發送");
+        if ((buttons & ActionButtons.Delete) != 0) Add("刪除");
+        return count == 0 ? 0f : total + style.ItemSpacing.X * (count - 1);
     }
 
     private void DrawSendSettings()
@@ -176,7 +297,7 @@ public sealed class TreasureListPanel
                              + "標記可以在 Mappy 的設定裡以來源「XivTreasureParty」單獨關掉。");
     }
 
-    private void DrawCell(Column column, List<Treasure> list, int index, TreasureNavigator.NavStatus navStatus)
+    private void DrawCell(Column column, List<Treasure> list, int index, TreasureNavigator.NavStatus navStatus, ActionButtons buttons)
     {
         var t = list[index];
         switch (column)
@@ -186,7 +307,7 @@ public sealed class TreasureListPanel
             case Column.Location: DrawLocationCell(t); break;
             case Column.Player: DrawPlayerCell(t); break;
             case Column.Note: DrawNoteCell(t); break;
-            case Column.Actions: DrawActionsCell(list, index, navStatus); break;
+            case Column.Actions: DrawActionsCell(list, index, navStatus, buttons); break;
         }
     }
 
@@ -279,74 +400,101 @@ public sealed class TreasureListPanel
         }
     }
 
-    private void DrawActionsCell(List<Treasure> list, int index, TreasureNavigator.NavStatus navStatus)
+    private void DrawActionsCell(List<Treasure> list, int index, TreasureNavigator.NavStatus navStatus, ActionButtons buttons)
     {
         var t = list[index];
         var canModifyOrder = Plugin.PartyService.CanModifyOrder();
         var orderBusy = _orderInFlight;
+        var first = true;
 
-        if (ImGui.SmallButton((t.Completed ? "取消" : "完成") + $"##c-{t.FirebaseKey}"))
+        if ((buttons & ActionButtons.Complete) != 0)
         {
-            var key = t.FirebaseKey;
-            RunTreasureOp(t.Completed ? "取消完成" : "標記完成", () => Plugin.PartyService.ToggleTreasureCompleteAsync(key));
+            NextButton(ref first);
+            if (ImGui.SmallButton((t.Completed ? "取消" : "完成") + $"##c-{t.FirebaseKey}"))
+            {
+                var key = t.FirebaseKey;
+                RunTreasureOp(t.Completed ? "取消完成" : "標記完成", () => Plugin.PartyService.ToggleTreasureCompleteAsync(key));
+            }
         }
-        ImGui.SameLine();
 
-        var canMoveUp = canModifyOrder && index > 0 && !orderBusy;
-        if (!canMoveUp) ImGui.BeginDisabled();
-        if (ImGui.SmallButton($"↑##u-{t.FirebaseKey}") && canMoveUp)
-            SwapOrder(t.FirebaseKey, list[index - 1].FirebaseKey);
-        if (!canMoveUp) ImGui.EndDisabled();
-        if (!canMoveUp && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(!canModifyOrder ? "房主已鎖定順序，只有房主能調整" : orderBusy ? "上一次調整順序還在送出中" : "已經是第一筆");
-        ImGui.SameLine();
-
-        var canMoveDown = canModifyOrder && index < list.Count - 1 && !orderBusy;
-        if (!canMoveDown) ImGui.BeginDisabled();
-        if (ImGui.SmallButton($"↓##d-{t.FirebaseKey}") && canMoveDown)
-            SwapOrder(t.FirebaseKey, list[index + 1].FirebaseKey);
-        if (!canMoveDown) ImGui.EndDisabled();
-        if (!canMoveDown && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(!canModifyOrder ? "房主已鎖定順序，只有房主能調整" : orderBusy ? "上一次調整順序還在送出中" : "已經是最後一筆");
-        ImGui.SameLine();
-
-        if (ImGui.SmallButton($"地圖##map-{t.FirebaseKey}"))
+        if ((buttons & ActionButtons.Move) != 0)
         {
-            TreasureLocator.OpenInGame(t);
+            NextButton(ref first);
+            var canMoveUp = canModifyOrder && index > 0 && !orderBusy;
+            if (!canMoveUp) ImGui.BeginDisabled();
+            if (ImGui.SmallButton($"↑##u-{t.FirebaseKey}") && canMoveUp)
+                SwapOrder(t.FirebaseKey, list[index - 1].FirebaseKey);
+            if (!canMoveUp) ImGui.EndDisabled();
+            if (!canMoveUp && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(!canModifyOrder ? "房主已鎖定順序，只有房主能調整" : orderBusy ? "上一次調整順序還在送出中" : "已經是第一筆");
+
+            NextButton(ref first);
+            var canMoveDown = canModifyOrder && index < list.Count - 1 && !orderBusy;
+            if (!canMoveDown) ImGui.BeginDisabled();
+            if (ImGui.SmallButton($"↓##d-{t.FirebaseKey}") && canMoveDown)
+                SwapOrder(t.FirebaseKey, list[index + 1].FirebaseKey);
+            if (!canMoveDown) ImGui.EndDisabled();
+            if (!canMoveDown && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(!canModifyOrder ? "房主已鎖定順序，只有房主能調整" : orderBusy ? "上一次調整順序還在送出中" : "已經是最後一筆");
         }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("在遊戲內開啟地圖並將旗標設在藏寶點");
-        ImGui.SameLine();
 
-        var canNavigate = navStatus.LifestreamAvailable && navStatus.Busy != true && !t.Completed;
-        if (!canNavigate) ImGui.BeginDisabled();
-        if (ImGui.SmallButton("前往##go-" + t.FirebaseKey))
-            TreasureNavigator.TryGoTo(t);
-        if (!canNavigate) ImGui.EndDisabled();
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(NavigateTooltip(navStatus, t));
-        ImGui.SameLine();
-
-        if (ImGui.SmallButton($"發送##send-{t.FirebaseKey}"))
+        if ((buttons & ActionButtons.Map) != 0)
         {
-            // 若玩家剛改完指令就直接按發送，先提交目前輸入值，避免這次仍使用舊頻道。
-            SaveChatCommand();
-            SendTreasureToChat(t);
+            NextButton(ref first);
+            if (ImGui.SmallButton($"地圖##map-{t.FirebaseKey}"))
+            {
+                TreasureLocator.OpenInGame(t);
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("在遊戲內開啟地圖並將旗標設在藏寶點");
         }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip($"以 {NormalizeChatCommand(Plugin.Config.TreasureChatCommand)} 發送『地圖 ( X , Y )』，含可點擊的地圖連結");
-        ImGui.SameLine();
 
-        // 不按 Ctrl 時照常畫（停用樣式會看起來像壞掉），只是點了不刪。
-        if (ImGui.SmallButton($"刪除##rm-{t.FirebaseKey}"))
+        if ((buttons & ActionButtons.Navigate) != 0)
         {
-            if (ImGui.GetIO().KeyCtrl)
-                RemoveTreasure(t);
-            else
-                ShowStatus("要按住 Ctrl 再點「刪除」才會刪除", isError: false);
+            NextButton(ref first);
+            var canNavigate = navStatus.LifestreamAvailable && navStatus.Busy != true && !t.Completed;
+            if (!canNavigate) ImGui.BeginDisabled();
+            if (ImGui.SmallButton("前往##go-" + t.FirebaseKey))
+                TreasureNavigator.TryGoTo(t);
+            if (!canNavigate) ImGui.EndDisabled();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(NavigateTooltip(navStatus, t));
         }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("按住 Ctrl 再點才會刪除。\n刪的是整隊共用的清單，隊友那邊也會一起消失。");
+
+        if ((buttons & ActionButtons.Send) != 0)
+        {
+            NextButton(ref first);
+            if (ImGui.SmallButton($"發送##send-{t.FirebaseKey}"))
+            {
+                // 若玩家剛改完指令就直接按發送，先提交目前輸入值，避免這次仍使用舊頻道。
+                SaveChatCommand();
+                SendTreasureToChat(t);
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"以 {NormalizeChatCommand(Plugin.Config.TreasureChatCommand)} 發送『地圖 ( X , Y )』，含可點擊的地圖連結");
+        }
+
+        if ((buttons & ActionButtons.Delete) != 0)
+        {
+            NextButton(ref first);
+            // 不按 Ctrl 時照常畫（停用樣式會看起來像壞掉），只是點了不刪。
+            if (ImGui.SmallButton($"刪除##rm-{t.FirebaseKey}"))
+            {
+                if (ImGui.GetIO().KeyCtrl)
+                    RemoveTreasure(t);
+                else
+                    ShowStatus("要按住 Ctrl 再點「刪除」才會刪除", isError: false);
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip("按住 Ctrl 再點才會刪除。\n刪的是整隊共用的清單，隊友那邊也會一起消失。");
+        }
+    }
+
+    private static void NextButton(ref bool first)
+    {
+        if (!first)
+            ImGui.SameLine();
+        first = false;
     }
 
     private void RemoveTreasure(Treasure t)

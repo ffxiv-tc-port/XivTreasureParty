@@ -457,7 +457,7 @@ public sealed class PartyPanel
         }
     }
 
-    private static void DrawMembers(PartyService party, SyncService sync)
+    private void DrawMembers(PartyService party, SyncService sync)
     {
         ImGui.Spacing();
         ImGui.TextUnformatted(party.MemberLimit is { } limit
@@ -466,7 +466,8 @@ public sealed class PartyPanel
         var cfg = Plugin.Config;
         var minHeight = UiScale.Px(MemberListMinDesign);
         var height = UiScale.Px(LayoutMath.ClampDesign(cfg.MemberListHeight, MemberListMinDesign, MemberListMaxDesign, Configuration.DefaultMemberListHeight));
-        var top = ImGui.GetCursorScreenPos().Y;
+        var topLeft = ImGui.GetCursorScreenPos();
+        var width = MathF.Max(LayoutMath.MinPane, ImGui.GetContentRegionAvail().X);
         if (ImGui.BeginChild("##members", new System.Numerics.Vector2(0, height), true))
         {
             foreach (var (uid, member) in sync.Members.OrderByDescending(kv => kv.Value.IsLeader == true).ThenBy(kv => kv.Value.Nickname))
@@ -484,25 +485,35 @@ public sealed class PartyPanel
         }
         ImGui.EndChild();
 
-        // 拖拉條放在清單下緣的間距裡（前後各退一個間距）。
-        var spacing = ImGui.GetStyle().ItemSpacing.Y;
-        var bar = LayoutMath.BarThickness(spacing, UiScale.Px(6f));
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() - spacing);
-        var drag = Splitter.Draw("##split-members", new System.Numerics.Vector2(MathF.Max(LayoutMath.MinPane, ImGui.GetContentRegionAvail().X), bar), vertical: false, alwaysLine: false);
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() - spacing);
+        // 拖拉條放在清單下緣的間距裡（佔掉原本的間距，下一個項目位置和舊版一樣），判定區往上伸進清單蓋住它的下框線。
+        // 不往下伸：下面緊接著是按鈕列，蓋到會搶走按鈕的滑鼠判定。
+        var style = ImGui.GetStyle();
+        var bar = LayoutMath.BarThickness(style.ItemSpacing.Y, UiScale.Px(6f));
+        var ext = LayoutMath.HitExtend(UiScale.Px(4f), style.WindowPadding.Y);
+        var bottom = topLeft.Y + height;
+        var drag = Splitter.Draw("##split-members",
+            new System.Numerics.Vector2(topLeft.X, bottom - ext),
+            new System.Numerics.Vector2(width, ext + bar),
+            vertical: false, lineAt: bottom + bar * 0.5f, Splitter.Look.Handle);
+        ImGui.SetCursorScreenPos(new System.Numerics.Vector2(topLeft.X, bottom + bar));
+        if (drag.Activated)
+            _dragStartMembers = height;
         if (drag.ResetRequested)
-        {
             cfg.MemberListHeight = Configuration.DefaultMemberListHeight;
-            cfg.Save();
-        }
         else if (drag.Dragging)
         {
-            var px = MathF.Max(minHeight, drag.MousePos.Y - top - bar * 0.5f);
+            var px = MathF.Max(minHeight, _dragStartMembers + drag.DragDelta);
             cfg.MemberListHeight = LayoutMath.ClampDesign(LayoutMath.ToDesign(px, UiScale.Px(1f)), MemberListMinDesign, MemberListMaxDesign, Configuration.DefaultMemberListHeight);
         }
-        if (drag.Released)
+        if (drag.Released || drag.ResetRequested)
+        {
             cfg.Save();
+            Plugin.Log.Information($"[版面] 成員清單高度{(drag.ResetRequested ? "還原預設" : "放開存檔")}：{cfg.MemberListHeight:0}");
+        }
     }
+
+    // 成員清單拖拉起點（像素）：按下那一幀記下，之後＝起點＋滑鼠位移。
+    private float _dragStartMembers;
 
     private const float MemberListMinDesign = 40f;
     private const float MemberListMaxDesign = 800f;
