@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
 using XivTreasureParty.Data;
+using TcUiKit;
 using XivTreasureParty.Game;
 
 namespace XivTreasureParty.UI;
@@ -116,7 +117,7 @@ public sealed class AddTreasurePanel
         if (!string.IsNullOrEmpty(_status) && DateTime.UtcNow < _statusUntil)
         {
             ImGui.Spacing();
-            ImGui.TextColored(new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f), _status);
+            ImGui.TextColored(TcUi.ToneColor(TcTone.Ok), _status);
         }
     }
 
@@ -127,7 +128,7 @@ public sealed class AddTreasurePanel
             return;
         if (!cfg.AutoCaptureOnDecode && !cfg.AutoOpenMapOnCapture)
             return;
-        alerts.Add(new UiAlert("讀取藏寶圖功能停用（自動預選與自動開圖不會作用）", new System.Numerics.Vector4(1f, 0.7f, 0.3f, 1f),
+        alerts.Add(new UiAlert("讀取藏寶圖功能停用（自動預選與自動開圖不會作用）", TcUi.ToneColor(TcTone.Warning),
             "遊戲改版後特徵碼對不上或核對不符，要等插件更新。\n\n（「新增藏寶圖」已隱藏，可從「顯示項目」打開。）"));
     }
 
@@ -165,7 +166,7 @@ public sealed class AddTreasurePanel
             }
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("讀取你背包中最新一張已解碼的藏寶圖，預選下方欄位。按下『加入清單』才會推送到隊伍。");
+            TcUi.Tooltip("讀取你背包中最新一張已解碼的藏寶圖，預選下方欄位。按下『加入清單』才會推送到隊伍。");
 
         var autoCapture = Plugin.Config.AutoCaptureOnDecode;
         if (ImGui.Checkbox("打開藏寶圖時自動選取", ref autoCapture))
@@ -175,7 +176,7 @@ public sealed class AddTreasurePanel
             if (autoCapture) Plugin.HuntAutoCapture.Reset();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("偵測到玩家解碼新藏寶圖時自動幫你填好下方欄位（仍需按『加入清單』才推送）");
+            TcUi.Tooltip("偵測到玩家解碼新藏寶圖時自動幫你填好下方欄位（仍需按『加入清單』才推送）");
 
         var autoOpen = Plugin.Config.AutoOpenMapOnCapture;
         if (ImGui.Checkbox("開圖後自動開啟地圖並設定旗標", ref autoOpen))
@@ -185,7 +186,7 @@ public sealed class AddTreasurePanel
             if (autoOpen) Plugin.HuntAutoCapture.Reset();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("偵測到玩家解碼新藏寶圖後，自動開啟對應地圖並把旗標設在寶藏位置；不需要同時開啟自動選取");
+            TcUi.Tooltip("偵測到玩家解碼新藏寶圖後，自動開啟對應地圖並把旗標設在寶藏位置；不需要同時開啟自動選取");
 
         ImGui.Spacing();
     }

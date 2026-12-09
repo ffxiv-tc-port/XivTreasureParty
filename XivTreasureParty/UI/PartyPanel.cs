@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Utility.Raii;
+using TcUiKit;
 using XivTreasureParty.Firebase;
 using XivTreasureParty.Game;
 using XivTreasureParty.Party;
@@ -114,7 +114,7 @@ public sealed class PartyPanel
         {
             ImGui.Spacing();
             ImGui.PushTextWrapPos(0f);
-            ImGui.TextColored(_statusIsError ? ErrorColor : new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f), _statusMessage);
+            ImGui.TextColored(_statusIsError ? ErrorColor : TcUi.ToneColor(TcTone.Ok), _statusMessage);
             ImGui.PopTextWrapPos();
         }
 
@@ -154,12 +154,12 @@ public sealed class PartyPanel
             if (!inParty && Plugin.AutoRejoinError is { } rejoinError)
                 alerts.Add(new UiAlert(rejoinError, ErrorColor, null));
             if (Plugin.AutoRejoinInProgress)
-                alerts.Add(new UiAlert("正在自動重新加入上次的隊伍…", new System.Numerics.Vector4(1f, 0.85f, 0.35f, 1f), null));
+                alerts.Add(new UiAlert("正在自動重新加入上次的隊伍…", TcUi.ToneColor(TcTone.Caution), null));
         }
 
         // 面板整塊沒畫時，按鈕操作的結果（尤其是失敗原因）改在這裡顯示。
         if (!paneDrawn && !string.IsNullOrEmpty(_statusMessage) && DateTime.UtcNow < _statusUntil)
-            alerts.Add(new UiAlert(_statusMessage, _statusIsError ? ErrorColor : new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f), null));
+            alerts.Add(new UiAlert(_statusMessage, _statusIsError ? ErrorColor : TcUi.ToneColor(TcTone.Ok), null));
     }
 
     /// <summary>
@@ -177,7 +177,7 @@ public sealed class PartyPanel
         ImGui.SameLine(0, UiScale.Px(4f));
         ImGui.TextColored(color, label);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(BuildConnectionTooltip(info, inParty, endpoint));
+            TcUi.Tooltip(BuildConnectionTooltip(info, inParty, endpoint));
 
         const string btnLabel = "重新連線";
         var btnWidth = ImGui.CalcTextSize(btnLabel).X + ImGui.GetStyle().FramePadding.X * 2f;
@@ -200,18 +200,18 @@ public sealed class PartyPanel
         if (cooling) ImGui.EndDisabled();
         // 停用中的項目預設不算 hover，要明確允許才看得到 tooltip。
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(cooling
+            TcUi.Tooltip(cooling
                 ? "剛剛已經送出重連要求，請稍候再按"
                 : "立刻重試一次同步連線；自動重連還在等待退避時間時按這顆會直接插隊。");
     }
 
     private static (string Label, System.Numerics.Vector4 Color) DescribeConnection(SyncConnectionInfo info, bool inParty)
     {
-        var green = new System.Numerics.Vector4(0.35f, 0.9f, 0.45f, 1f);
-        var yellow = new System.Numerics.Vector4(1f, 0.85f, 0.35f, 1f);
-        var orange = new System.Numerics.Vector4(1f, 0.62f, 0.25f, 1f);
-        var red = new System.Numerics.Vector4(1f, 0.4f, 0.4f, 1f);
-        var grey = new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f);
+        var green = TcUi.ToneColor(TcTone.Ok);
+        var yellow = TcUi.ToneColor(TcTone.Caution);
+        var orange = TcUi.ToneColor(TcTone.Warning);
+        var red = TcUi.ToneColor(TcTone.Error);
+        var grey = TcUi.ToneColor(TcTone.Unknown);
 
         switch (info.State)
         {
@@ -312,7 +312,7 @@ public sealed class PartyPanel
 
         var autoRejoining = Plugin.AutoRejoinInProgress;
         if (autoRejoining)
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.85f, 0.35f, 1f), "正在自動重新加入上次的隊伍…");
+            ImGui.TextColored(TcUi.ToneColor(TcTone.Caution), "正在自動重新加入上次的隊伍…");
         ImGui.Spacing();
 
         // 推彈條件用區域變數：AutoRejoinInProgress 由背景執行緒改，同一幀內可能翻轉。
@@ -370,12 +370,12 @@ public sealed class PartyPanel
             Plugin.Config.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("開啟後，插件載入時若記得上次的隊伍代碼，會自動連線到同步伺服器並重新加入。\n"
+            TcUi.Tooltip("開啟後，插件載入時若記得上次的隊伍代碼，會自動連線到同步伺服器並重新加入。\n"
                              + "關閉時（預設）載入插件不會連線，只有按「建立新隊伍」或「加入」才會連線。\n"
                              + "改這個選項不會立刻連線，下次載入插件才生效。");
     }
 
-    private static readonly System.Numerics.Vector4 ErrorColor = new(1f, 0.4f, 0.4f, 1f);
+    private static System.Numerics.Vector4 ErrorColor => TcUi.ToneColor(TcTone.Error);
 
     private bool _joinCodePrefilled;
 
@@ -432,7 +432,7 @@ public sealed class PartyPanel
                 ShowStatus("已複製邀請網址到剪貼簿");
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("複製臨時伺服器的邀請網址：裝了插件的隊友貼進「加入」框，\n沒裝插件的隊友用瀏覽器開（伺服器有提供臨時網頁時）。");
+                TcUi.Tooltip("複製臨時伺服器的邀請網址：裝了插件的隊友貼進「加入」框，\n沒裝插件的隊友用瀏覽器開（伺服器有提供臨時網頁時）。");
             ImGui.SameLine();
             if (ImGui.SmallButton("送到頻道##sendinvite"))
                 SendInviteToChat(invite);
@@ -443,7 +443,7 @@ public sealed class PartyPanel
         if (party.SessionLostReason is { } lost)
         {
             ImGui.PushTextWrapPos(0f);
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.4f, 0.4f, 1f), $"{lost}。同步與心跳已停止，按「離開隊伍」清除後再建立或加入。");
+            ImGui.TextColored(ErrorColor, $"{lost}。同步與心跳已停止，按「離開隊伍」清除後再建立或加入。");
             ImGui.PopTextWrapPos();
         }
 
@@ -562,7 +562,7 @@ public sealed class PartyPanel
         if (!party.IsLeader && party.OrderLocked)
         {
             ImGui.Spacing();
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.7f, 0.3f, 1f), "房主已鎖定順序");
+            ImGui.TextColored(TcUi.ToneColor(TcTone.Warning), "房主已鎖定順序");
         }
 
         if (!custom && party.IsLeader)
@@ -575,7 +575,7 @@ public sealed class PartyPanel
                 _openMigrateConfirm = true;
             if (cannotMigrate) ImGui.EndDisabled();
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip(target == null
+                TcUi.Tooltip(target == null
                     ? $"先在下方「進階：臨時伺服器」填好伺服器網址（{targetError}）"
                     : "cycleapple 連線滿了時用：把未完成的藏寶圖搬到臨時伺服器的新隊伍，並在頻道送出邀請網址。按了會先確認。");
         }
@@ -612,10 +612,6 @@ public sealed class PartyPanel
             _authUrlBuf = cfg.CustomAuthUrl ?? "";
         }
 
-        ImGui.PushTextWrapPos(0f);
-        ImGui.TextDisabled("平時用 cycleapple。只有它連線滿或連不上時，才切到自己或朋友架的臨時伺服器。網址空白時不會連任何臨時伺服器，存檔也不會連線。");
-        ImGui.PopTextWrapPos();
-
         var party = Plugin.PartyService;
         var current = Plugin.Backend.Current;
         var customEndpoint = CustomEndpoint(out var customError);
@@ -639,6 +635,7 @@ public sealed class PartyPanel
                 ? $"先在下面填好伺服器網址（{customError}）"
                 : inParty ? "在隊伍中不能切換，先離開隊伍" : "改連下面填的臨時伺服器；網頁版的使用者看不到這邊的隊伍");
         if (lockSwitch) ImGui.EndDisabled();
+        TcUi.InfoMarker("平時用 cycleapple。只有它連線滿或連不上時，才切到自己或朋友架的臨時伺服器。網址空白時不會連任何臨時伺服器，存檔也不會連線。");
         if (inParty)
             ImGui.TextDisabled("在隊伍中不能切換後端，先離開隊伍。");
 
@@ -700,7 +697,7 @@ public sealed class PartyPanel
             StartConnectionTest(customEndpoint);
         if (cannotTest) ImGui.EndDisabled();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(customEndpoint == null
+            TcUi.Tooltip(customEndpoint == null
                 ? $"先填好伺服器網址（{customError}）"
                 : "只在按下時連一次：確認對方是不是 XTP 自架服務、資料庫與驗證服務有沒有照 Firebase 的格式回應。\n不帶任何憑證、不建帳號、不寫資料。");
 
@@ -709,7 +706,7 @@ public sealed class PartyPanel
         {
             ImGui.PushTextWrapPos(0f);
             foreach (var line in lines)
-                ImGui.TextColored(line.Ok ? new System.Numerics.Vector4(0.6f, 0.9f, 0.6f, 1f) : ErrorColor, (line.Ok ? "○ " : "× ") + line.Text);
+                ImGui.TextColored(line.Ok ? TcUi.ToneColor(TcTone.Ok) : ErrorColor, (line.Ok ? "○ " : "× ") + line.Text);
             ImGui.TextUnformatted(_testOk ? "結果：可以使用" : "結果：不能使用");
             ImGui.PopTextWrapPos();
         }
@@ -722,7 +719,7 @@ public sealed class PartyPanel
             cfg.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("開啟（預設）時每人只佔同步伺服器 1 條連線，原本是 3 條；伺服器同時連線有上限，佔得越少越不容易被擋。\n"
+            TcUi.Tooltip("開啟（預設）時每人只佔同步伺服器 1 條連線，原本是 3 條；伺服器同時連線有上限，佔得越少越不容易被擋。\n"
                              + "伺服器不准用一條連線讀整個隊伍時，會自動改回 3 條。\n"
                              + "使用 WebSocket 時不論一條或三條都只佔 1 條連線，這個選項只影響 SSE。\n"
                              + "改這個選項下次建立／加入隊伍才生效。");
@@ -734,18 +731,14 @@ public sealed class PartyPanel
             cfg.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("開啟（預設）時，連 cycleapple 或自己的 Firebase 會用和網頁版相同的 WebSocket 連線：\n"
+            TcUi.Tooltip("開啟（預設）時，連 cycleapple 或自己的 Firebase 會用和網頁版相同的 WebSocket 連線：\n"
                              + "每小時換登入憑證時不必斷線重連，伺服器連線快滿時不會在換證那一刻被搶走位子。\n"
                              + "WebSocket 連不上或看不懂時會自動改用原本的 SSE 連線。臨時伺服器一律用 SSE。\n"
                              + "關掉＝一律用 SSE（舊行為）。改這個選項下次建立／加入隊伍才生效。");
     }
 
-    /// <summary>停用區段裡面的說明框照樣全亮（BeginDisabled 會把之後開的視窗一起調暗）。</summary>
-    private static void FullAlphaTooltip(string text)
-    {
-        using (ImRaii.PushStyle(ImGuiStyleVar.Alpha, 1f))
-            ImGui.SetTooltip(text);
-    }
+    /// <summary>停用區段裡面的說明框照樣全亮（BeginDisabled 會把之後開的視窗一起調暗；kit 會推 Alpha=1）。</summary>
+    private static void FullAlphaTooltip(string text) => TcUi.Tooltip(text);
 
     private void SwitchBackend(BackendEndpoint endpoint)
     {
@@ -804,7 +797,8 @@ public sealed class PartyPanel
             var host = Uri.TryCreate(_pendingInviteUrl, UriKind.Absolute, out var u) ? u.Authority : _pendingInviteUrl;
             ImGui.PushTextWrapPos(UiScale.Px(420f));
             ImGui.TextUnformatted($"將連到 {host}，要繼續嗎？");
-            ImGui.TextDisabled($"會切換到「自訂伺服器（臨時）」並加入隊伍 {_pendingInviteCode}。網頁版的使用者看不到這個隊伍。\n要回 cycleapple：離開隊伍後在「進階：臨時伺服器」切回。");
+            TcUi.InfoMarker("要回 cycleapple：離開隊伍後在「進階：臨時伺服器」切回。");
+            ImGui.TextDisabled($"會切換到「自訂伺服器（臨時）」並加入隊伍 {_pendingInviteCode}。網頁版的使用者看不到這個隊伍。");
             ImGui.PopTextWrapPos();
             if (ImGui.Button("繼續", UiScale.Px(100f, 0f)))
             {
@@ -824,7 +818,8 @@ public sealed class PartyPanel
             var cmd = TreasureListPanel.NormalizeChatCommand(Plugin.Config.TreasureChatCommand);
             ImGui.PushTextWrapPos(UiScale.Px(420f));
             ImGui.TextUnformatted($"把未完成的藏寶圖（目前看到 {pending} 張）搬到臨時伺服器 {target?.DisplayHost ?? "?"} 的新隊伍，並離開目前的 cycleapple 隊伍？");
-            ImGui.TextDisabled($"清單會重新從 cycleapple 讀一次（不需要即時連線）。完成後用 {cmd} 送出邀請網址，隊友貼進「加入」框就能跟上。");
+            TcUi.InfoMarker("清單會重新從 cycleapple 讀一次（不需要即時連線）。");
+            ImGui.TextDisabled($"完成後用 {cmd} 送出邀請網址，隊友貼進「加入」框就能跟上。");
             ImGui.PopTextWrapPos();
             var canGo = target != null && !_busy;
             if (!canGo) ImGui.BeginDisabled();

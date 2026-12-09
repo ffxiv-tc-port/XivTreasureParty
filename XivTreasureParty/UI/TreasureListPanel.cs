@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
+using TcUiKit;
 using XivTreasureParty.Data;
 using XivTreasureParty.Game;
 using XivTreasureParty.Party.Models;
@@ -25,8 +26,11 @@ public sealed class TreasureListPanel
     private volatile bool _orderInFlight;
 
     private sealed record StatusLine(string Message, bool IsError, DateTime Until);
-    private static readonly System.Numerics.Vector4 ErrorColor = new(1f, 0.4f, 0.4f, 1f);
-    private static readonly System.Numerics.Vector4 HintColor = new(1f, 0.7f, 0.3f, 1f);
+    private static System.Numerics.Vector4 ErrorColor => TcUi.ToneColor(TcTone.Error);
+    private static System.Numerics.Vector4 HintColor => TcUi.ToneColor(TcTone.Warning);
+
+    // 佔位符清單是常數：第一次畫才組，之後每幀沿用。
+    private static string? _placeholderTokens;
 
     public TreasureListPanel()
     {
@@ -73,7 +77,7 @@ public sealed class TreasureListPanel
         {
             ImGui.TextDisabled("收到的座標文字轉地圖連結：停用");
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(MapLinkDisabledReason);
+                TcUi.Tooltip(MapLinkDisabledReason);
         }
 
         DrawStatus();
@@ -116,7 +120,7 @@ public sealed class TreasureListPanel
         if (status != null && DateTime.UtcNow < status.Until)
             alerts.Add(new UiAlert(status.Message, status.IsError ? ErrorColor : HintColor, null));
         if (!Plugin.MapLinkAutoConverter.IsAvailable)
-            alerts.Add(new UiAlert("收到的座標文字轉地圖連結：停用", new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f), MapLinkDisabledReason));
+            alerts.Add(new UiAlert("收到的座標文字轉地圖連結：停用", TcUi.ToneColor(TcTone.Unknown), MapLinkDisabledReason));
     }
 
     private void DrawTable(Configuration cfg, List<Treasure> treasures)
@@ -275,12 +279,12 @@ public sealed class TreasureListPanel
         if (commandCommitted || ImGui.IsItemDeactivatedAfterEdit())
             SaveChatCommand();
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("藏寶圖座標的發送頻道，例如 /p（小隊）或 /cwl1（跨界通訊貝 1）");
+            TcUi.Tooltip("藏寶圖座標的發送頻道，例如 /p（小隊）或 /cwl1（跨界通訊貝 1）");
         ImGui.SameLine();
         if (ImGui.SmallButton(_showTemplate ? "收起訊息格式" : "訊息格式…"))
             _showTemplate = !_showTemplate;
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("自訂按「發送」時送出的訊息內容（例如只送角色和地圖連結）");
+            TcUi.Tooltip("自訂按「發送」時送出的訊息內容（例如只送角色和地圖連結）");
         if (_showTemplate)
             DrawTemplateEditor();
 
@@ -292,7 +296,7 @@ public sealed class TreasureListPanel
             Plugin.MappyMarkers.MarkDirty();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("把清單裡尚未完成的藏寶點「全部」畫到 Mappy 的地圖上（不只一個旗標）。\n"
+            TcUi.Tooltip("把清單裡尚未完成的藏寶點「全部」畫到 Mappy 的地圖上（不只一個旗標）。\n"
                              + "需要安裝 Mappy；沒裝時這個選項不會有任何作用，原本的『地圖』按鈕照舊。\n"
                              + "標記可以在 Mappy 的設定裡以來源「XivTreasureParty」單獨關掉。");
     }
@@ -458,7 +462,7 @@ public sealed class TreasureListPanel
                 TreasureNavigator.TryGoTo(t);
             if (!canNavigate) ImGui.EndDisabled();
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip(NavigateTooltip(navStatus, t));
+                TcUi.Tooltip(NavigateTooltip(navStatus, t));
         }
 
         if ((buttons & ActionButtons.Send) != 0)
@@ -471,7 +475,7 @@ public sealed class TreasureListPanel
                 SendTreasureToChat(t);
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"以 {NormalizeChatCommand(Plugin.Config.TreasureChatCommand)} 發送『地圖 ( X , Y )』，含可點擊的地圖連結");
+                TcUi.Tooltip($"以 {NormalizeChatCommand(Plugin.Config.TreasureChatCommand)} 發送『地圖 ( X , Y )』，含可點擊的地圖連結");
         }
 
         if ((buttons & ActionButtons.Delete) != 0)
@@ -486,7 +490,7 @@ public sealed class TreasureListPanel
                     ShowStatus("要按住 Ctrl 再點「刪除」才會刪除", isError: false);
             }
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip("按住 Ctrl 再點才會刪除。\n刪的是整隊共用的清單，隊友那邊也會一起消失。");
+                TcUi.Tooltip("按住 Ctrl 再點才會刪除。\n刪的是整隊共用的清單，隊友那邊也會一起消失。");
         }
     }
 
@@ -573,7 +577,7 @@ public sealed class TreasureListPanel
             TreasureNavigator.TryGoTo(next);
         if (!canGo) ImGui.EndDisabled();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(NavigateTooltip(status, next));
+            TcUi.Tooltip(NavigateTooltip(status, next));
         ImGui.SameLine();
 
         var fly = Plugin.Config.NavigateWithFlight;
@@ -583,7 +587,7 @@ public sealed class TreasureListPanel
             Plugin.Config.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("最後一段路允許使用飛行坐騎。\n區域不可飛、或還沒解鎖飛行時，Lifestream 會自動改用走的。");
+            TcUi.Tooltip("最後一段路允許使用飛行坐騎。\n區域不可飛、或還沒解鎖飛行時，Lifestream 會自動改用走的。");
         ImGui.SameLine();
 
         // 「不知道」要在列上看得見：問不到 Lifestream 狀態時畫灰字的問號，不要畫成「就緒」。
@@ -694,11 +698,11 @@ public sealed class TreasureListPanel
         if (ImGui.SmallButton("最簡"))
             SaveTemplate(ChatTemplate.Minimal);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("只送「頻道指令 角色 地圖連結」。\n如果隊友那邊只看到名字、沒有連結，請改回完整格式。");
+            TcUi.Tooltip("只送「頻道指令 角色 地圖連結」。\n如果隊友那邊只看到名字、沒有連結，請改回完整格式。");
 
-        ImGui.TextDisabled("可用：" + string.Join(" ", ChatTemplate.Placeholders.Select(p => p.Token)));
+        ImGui.TextDisabled(_placeholderTokens ??= "可用：" + string.Join(" ", ChatTemplate.Placeholders.Select(p => p.Token)));
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(string.Join("\n", ChatTemplate.Placeholders.Select(p => $"{p.Token}：{p.Help}"))
+            TcUi.Tooltip(string.Join("\n", ChatTemplate.Placeholders.Select(p => $"{p.Token}：{p.Help}"))
                              + "\n\n值是空的佔位符會連同旁邊一個空白一起省略。");
 
         ImGui.PushTextWrapPos(0f);

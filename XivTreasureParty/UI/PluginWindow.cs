@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using TcUiKit;
 
 namespace XivTreasureParty.UI;
 
@@ -25,6 +26,10 @@ public sealed class PluginWindow
     // 拖拉起點（像素）：按下那一幀記下，之後＝起點＋滑鼠位移。
     private float _dragStartLeft;
     private float _dragStartTop;
+
+    // 選單標題只在隱藏數變了才重組，不每幀配置。
+    private int _viewHidden = -1;
+    private string _viewTitle = "顯示項目###xtp-view";
 
     public void Draw()
     {
@@ -210,8 +215,12 @@ public sealed class PluginWindow
             return;
 
         var hidden = cfg.HiddenItemCount();
-        var title = hidden > 0 ? $"顯示項目（已隱藏 {hidden} 項）###xtp-view" : "顯示項目###xtp-view";
-        if (ImGui.BeginMenu(title))
+        if (hidden != _viewHidden)
+        {
+            _viewHidden = hidden;
+            _viewTitle = hidden > 0 ? $"顯示項目（已隱藏 {hidden} 項）###xtp-view" : "顯示項目###xtp-view";
+        }
+        if (ImGui.BeginMenu(_viewTitle))
         {
             var changed = false;
             ImGui.TextDisabled("左欄");
@@ -238,7 +247,7 @@ public sealed class PluginWindow
                 if (ImGui.MenuItem("欄寬還原預設"))
                     _listPanel.ResetColumnWidths(cfg);
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("地點 / 座標、負責玩家、備註三欄的寬度回到預設。\n欄寬是拖清單標題列上的直線調整的。");
+                    TcUi.Tooltip("地點 / 座標、負責玩家、備註三欄的寬度回到預設。\n欄寬是拖清單標題列上的直線調整的。");
                 ImGui.EndMenu();
             }
             if (ImGui.BeginMenu("操作按鈕"))
@@ -264,7 +273,7 @@ public sealed class PluginWindow
                 changed = true;
             }
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("左右欄寬、左欄上下分界、成員清單高度回到預設。\n也可以在個別拖拉條上按兩下，只還原那一條。");
+                TcUi.Tooltip("左右欄寬、左欄上下分界、成員清單高度回到預設。\n也可以在個別拖拉條上按兩下，只還原那一條。");
             if (changed)
                 cfg.Save();
             ImGui.EndMenu();
@@ -296,7 +305,7 @@ public sealed class PluginWindow
         {
             ImGui.TextColored(alert.Color, alert.Text);
             if (alert.Tooltip != null && ImGui.IsItemHovered())
-                ImGui.SetTooltip(alert.Tooltip);
+                TcUi.Tooltip(alert.Tooltip);
         }
         ImGui.PopTextWrapPos();
     }
