@@ -3,11 +3,12 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using Dalamud.Game;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using Dalamud.Utility.Signatures;
+using FFXIVClientStructs.FFXIV.Client.System.String;
 
 namespace XivTreasureParty.Game;
 
@@ -25,11 +26,21 @@ namespace XivTreasureParty.Game;
 /// </summary>
 public sealed unsafe class MapLinkAutoConverter : IDisposable
 {
-    private delegate nint MessageParseDelegate(nint a, nint b);
+    // c：呼叫端傳 0/1；原生函式把它整個 qword 往下轉交，所以維持指標寬度。
+    private delegate nint MessageParseDelegate(nint a, nint b, nint c);
 
-    [Signature("E8 ?? ?? ?? ?? 48 8B D0 48 8D 4D D0 E8 ?? ?? ?? ?? 49 8B 07",
-               DetourName = nameof(ParseMessageDetour))]
-    private readonly Hook<MessageParseDelegate>? _hook = null;
+    // 呼叫點：第一個 E8 是 hook 對象（回傳 Utf8String*），緊接著把回傳值當來源傳給第二個 E8（Utf8String 複製建構子）。
+    private const string ParseCallSiteSig = "E8 ?? ?? ?? ?? 48 8B D0 48 8D 4D D0 E8 ?? ?? ?? ?? 49 8B 07";
+    private const int SecondCallOffset = 12;
+    private const string Utf8StringCopyCtorShape = "48 89 5C 24 ?? 57 48 83 EC 20 48 8D 41 22 66 C7 41 20 01 01";
+
+    // 超過就不轉換（聊天訊息遠小於此）；也擋住 BufUsed 被讀成垃圾時的大配置。
+    private const long MaxMessageBytes = 0x10000;
+
+    private readonly Hook<MessageParseDelegate>? _hook;
+
+    /// <summary>hook 已建立；false＝特徵碼找不到或形狀核對不符，收到的座標文字不會轉成地圖連結。</summary>
+    public bool IsAvailable => _hook != null;
 
     // 規格：必須有  (FFXIV 內建的旗標 PUA 字符) 開頭，
     // 例如 "🚩太陽神草原 ( 32.6  , 28.3 )"。注意座標前後都有空格、 , 前是雙空格。
@@ -44,7 +55,6 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
         try
         {
             var sheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.TerritoryType>();
-            if (sheet == null) return dict;
             foreach (var zone in sheet)
             {
                 try
@@ -63,21 +73,49 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
         return dict;
     });
 
-    public MapLinkAutoConverter(IGameInteropProvider interop)
+    public MapLinkAutoConverter(IGameInteropProvider interop, ISigScanner scanner)
     {
         try
         {
-            interop.InitializeFromAttributes(this);
-            _hook?.Enable();
-            if (_hook == null)
-                Plugin.Log.Warning("[MapLinkAutoConverter] sig 找不到，地圖連結轉換功能無法啟用");
-            else
-                Plugin.Log.Info("[MapLinkAutoConverter] 已啟用接收端地圖連結轉換");
+            if (!TryResolveTarget(scanner, out var target, out var reason))
+            {
+                Plugin.Log.Warning($"[MapLinkAutoConverter] {reason}：收到的座標文字轉地圖連結功能停用（遊戲改版後需要更新）");
+                return;
+            }
+            _hook = interop.HookFromAddress<MessageParseDelegate>(target, ParseMessageDetour);
+            _hook.Enable();
+            Plugin.Log.Info("[MapLinkAutoConverter] 已啟用接收端地圖連結轉換");
         }
         catch (Exception ex)
         {
             Plugin.Log.Warning($"[MapLinkAutoConverter] 初始化失敗: {ex.Message}");
         }
+    }
+
+    // 命中錯的函式時 detour 會把任意回傳值當 Utf8String* 解參（攔不到），所以 hook 前先核對呼叫點形狀。
+    private static bool TryResolveTarget(ISigScanner scanner, out nint target, out string reason)
+    {
+        target = 0;
+        var sites = scanner.ScanAllText(ParseCallSiteSig);
+        if (sites.Length != 1)
+        {
+            reason = $"特徵碼命中 {sites.Length} 處（應為 1）";
+            return false;
+        }
+        if (!CodeShape.TryCallTarget(scanner, sites[0], out var parse) ||
+            !CodeShape.TryCallTarget(scanner, sites[0] + SecondCallOffset, out var copyCtor))
+        {
+            reason = "呼叫點的呼叫目標不在程式碼區段內";
+            return false;
+        }
+        if (!CodeShape.MatchesAt(scanner, copyCtor, Utf8StringCopyCtorShape))
+        {
+            reason = "呼叫點形狀核對不符（回傳值的去處不是 Utf8String 複製建構子）";
+            return false;
+        }
+        target = parse;
+        reason = string.Empty;
+        return true;
     }
 
     public void Dispose()
@@ -86,19 +124,23 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
         try { _hook?.Dispose(); } catch { }
     }
 
-    private nint ParseMessageDetour(nint a, nint b)
+    private nint ParseMessageDetour(nint a, nint b, nint c)
     {
-        var ret = _hook!.Original(a, b);
+        var ret = _hook!.OriginalDisposeSafe(a, b, c);
         if (!Plugin.Config.EnableMapLinkConversion) return ret;
 
+        if (ret == 0) return ret;
         try
         {
-            var pMessage = Marshal.ReadIntPtr(ret);
+            var str = (Utf8String*)ret;
+            var pMessage = (nint)str->StringPtr.Value;
             if (pMessage == IntPtr.Zero) return ret;
 
-            // 計算 null-terminated 長度
-            var length = 0;
-            while (Marshal.ReadByte(pMessage, length) != 0) length++;
+            // 只在 BufUsed 範圍內找結尾 0，不沿指標一路掃。
+            var used = str->BufUsed;
+            if (used <= 0 || used > str->BufSize || used > MaxMessageBytes) return ret;
+            var length = new ReadOnlySpan<byte>((byte*)pMessage, (int)used).IndexOf((byte)0);
+            if (length < 0) length = (int)used;
             if (length == 0) return ret;
 
             var raw = new byte[length];
@@ -135,13 +177,9 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
                 if (dedupChanged)
                 {
                     var newMessage = parsed.Encode();
-                    var capacity = Marshal.ReadInt64(ret + 8);
+                    var capacity = str->BufSize;
                     if (newMessage.Length + 1 <= capacity)
-                    {
-                        Marshal.WriteInt64(ret + 16, newMessage.Length + 1);
-                        Marshal.Copy(newMessage, 0, pMessage, newMessage.Length);
-                        Marshal.WriteByte(pMessage, newMessage.Length, 0x00);
-                    }
+                        WriteBackInPlace(str, pMessage, newMessage);
                 }
                 return ret;
             }
@@ -160,7 +198,6 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
                 var mapId = ids.MapId;
 
                 var mapSheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Map>();
-                if (mapSheet == null) return ret;
                 var map = mapSheet.GetRow(mapId);
 
                 if (!float.TryParse(match.Groups["x"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ||
@@ -185,15 +222,13 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
                 parsed.Payloads.InsertRange(i, newPayloads);
 
                 var newMessage = parsed.Encode();
-                var capacity = Marshal.ReadInt64(ret + 8);
+                var capacity = str->BufSize;
                 if (newMessage.Length + 1 > capacity)
                 {
                     Plugin.Log.Debug($"[MapLinkAutoConverter] 訊息容量 {capacity} 不足以容納 {newMessage.Length + 1} bytes");
                     return ret;
                 }
-                Marshal.WriteInt64(ret + 16, newMessage.Length + 1);
-                Marshal.Copy(newMessage, 0, pMessage, newMessage.Length);
-                Marshal.WriteByte(pMessage, newMessage.Length, 0x00);
+                WriteBackInPlace(str, pMessage, newMessage);
                 break;
             }
         }
@@ -203,5 +238,16 @@ public sealed unsafe class MapLinkAutoConverter : IDisposable
         }
 
         return ret;
+    }
+
+    // 呼叫端已確認 newMessage.Length + 1 <= BufSize；就地寫入、不重配置緩衝區。
+    // 欄位照原生 SetString：0x18 是 UTF-8 字元數快取、0x20（CS 名 IsEmpty）是「快取有效」旗標，
+    // SetString 只清旗標讓下次取字元數重算，不直接寫 0x18。
+    private static void WriteBackInPlace(Utf8String* str, nint pMessage, byte[] newMessage)
+    {
+        Marshal.Copy(newMessage, 0, pMessage, newMessage.Length);
+        Marshal.WriteByte(pMessage, newMessage.Length, 0x00);
+        str->BufUsed = newMessage.Length + 1;
+        str->IsEmpty = false;
     }
 }

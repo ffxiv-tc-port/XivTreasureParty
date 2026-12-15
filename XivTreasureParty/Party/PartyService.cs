@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using XivTreasureParty.Firebase;
 using XivTreasureParty.Party.Models;
@@ -21,6 +22,7 @@ public sealed class PartyService
 
     private readonly FirebaseDatabaseClient _db;
     private readonly FirebaseAuthClient _auth;
+    private readonly BackendSelector _backend;
 
     public string? CurrentPartyCode { get; private set; }
     public string? CurrentUserId { get; private set; }
@@ -31,11 +33,28 @@ public sealed class PartyService
 
     public bool IsInParty => !string.IsNullOrEmpty(CurrentPartyCode);
 
-    public PartyService(FirebaseDatabaseClient db, FirebaseAuthClient auth)
+    private volatile string? _sessionLostReason;
+
+    /// <summary>
+    /// 還記著隊伍代碼，但這個隊伍已經不能用了（隊伍被刪、伺服器一直拒絕成員資料、登入身分換了）。
+    /// 串流與心跳已停；只剩「離開隊伍」清狀態。null＝正常。
+    /// </summary>
+    public string? SessionLostReason => _sessionLostReason;
+
+    /// <summary>第一次判定隊伍不能用時觸發一次（在執行緒池上）；訂閱端負責停串流與心跳。</summary>
+    public event Action? SessionLost;
+
+    /// <summary>目前後端的人數上限；null＝由伺服器決定（臨時伺服器）。</summary>
+    public int? MemberLimit => _backend.Current.Kind == BackendKind.Cycleapple ? MaxMembers : null;
+
+    public PartyService(FirebaseDatabaseClient db, FirebaseAuthClient auth, BackendSelector backend)
     {
         _db = db;
         _auth = auth;
+        _backend = backend;
     }
+
+    private BackendKind Kind => _backend.Current.Kind;
 
     public async Task<string> CreatePartyAsync(string? nickname = null)
     {
@@ -45,14 +64,14 @@ public sealed class PartyService
         string code = "";
         for (var attempt = 0; attempt < 10; attempt++)
         {
-            code = PartyCodeGenerator.Generate();
+            code = PartyCodeGenerator.Generate(PartyCodeGenerator.LengthFor(Kind));
             if (!await _db.ExistsAsync($"parties/{code}").ConfigureAwait(false)) break;
             code = "";
         }
         if (string.IsNullOrEmpty(code))
             throw new Exception("無法生成唯一的隊伍代碼，請稍後再試");
 
-        Nickname = ResolveNickname(nickname, uid);
+        Nickname = await ResolveNicknameAsync(nickname, uid).ConfigureAwait(false);
         var expiresAt = DateTimeOffset.UtcNow.AddHours(PartyExpiryHours).ToUnixTimeMilliseconds();
 
         var payload = new Dictionary<string, object?>
@@ -83,6 +102,7 @@ public sealed class PartyService
         ExpiresAt = expiresAt;
         IsLeader = true;
         OrderLocked = false;
+        _sessionLostReason = null;
         PersistState();
 
         Plugin.Log.Info($"隊伍建立成功：{code}");
@@ -92,49 +112,54 @@ public sealed class PartyService
     public async Task JoinPartyAsync(string partyCode, string? nickname = null)
     {
         partyCode = partyCode.Trim().ToUpperInvariant();
-        if (!PartyCodeGenerator.IsValidFormat(partyCode))
+        var kind = Kind;
+        if (!PartyCodeGenerator.IsValidFormat(partyCode, PartyCodeGenerator.LengthFor(kind)))
+        {
+            if (kind == BackendKind.Cycleapple && PartyCodeGenerator.IsValidFormat(partyCode, PartyCodeGenerator.CustomCodeLength))
+                throw new Exception("這是臨時伺服器的隊伍代碼（10 碼），請貼上完整的邀請網址，或先在「進階：臨時伺服器」切到自訂伺服器");
+            if (kind == BackendKind.Custom && PartyCodeGenerator.IsValidFormat(partyCode, PartyCodeGenerator.CodeLength))
+                throw new Exception("這是 cycleapple 的隊伍代碼（8 碼），目前連的是臨時伺服器；要回 cycleapple 請在「進階：臨時伺服器」切回");
             throw new Exception("隊伍代碼格式不正確");
+        }
 
         await _auth.EnsureSignedInAsync().ConfigureAwait(false);
         var uid = _auth.LocalId ?? throw new Exception("使用者未登入");
 
-        var root = await _db.GetAsync<PartyRoot>($"parties/{partyCode}").ConfigureAwait(false);
-        if (root == null)
-            throw new Exception("找不到此隊伍，請確認代碼是否正確");
+        // GetAsync 回 null 只發生在 2xx 且內容是 null／空白（節點不存在）；認證失敗、網路錯誤都擲例外。
+        if (await _db.GetAsync<JsonElement?>($"parties/{partyCode}").ConfigureAwait(false) is not { } node)
+            throw new PartyGoneException("找不到此隊伍，請確認代碼是否正確");
+        var meta = PartyJson.ReadMeta(PartyJson.Child(node, "meta"));
+        var members = PartyJson.ReadMembers(PartyJson.Child(node, "members"));
 
-        if (root.Meta?.ExpiresAt is { } exp && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > exp)
-        {
-            try { await _db.RemoveAsync($"parties/{partyCode}").ConfigureAwait(false); } catch { }
-            throw new Exception("此隊伍已過期");
-        }
+        // 刻意只回報不刪：判斷用的是本機時鐘，時鐘偏差時刪掉的可能是還有人在用的隊伍；清理交給伺服器與建立者。
+        if (meta?.ExpiresAt is { } exp && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > exp)
+            throw new PartyGoneException("此隊伍已過期");
 
-        var memberCount = root.Members?.Count ?? 0;
-        if (memberCount >= MaxMembers && !(root.Members?.ContainsKey(uid) ?? false))
+        if (kind == BackendKind.Cycleapple && members.Count >= MaxMembers && !members.ContainsKey(uid))
             throw new Exception($"隊伍已滿 ({MaxMembers}/{MaxMembers})");
+        var isLeader = members.TryGetValue(uid, out var self) && self.IsLeader;
 
-        Nickname = ResolveNickname(nickname, uid);
+        Nickname = await ResolveNicknameAsync(nickname, uid).ConfigureAwait(false);
 
         var member = new Dictionary<string, object?>
         {
             ["joinedAt"] = ServerTimestamp.Instance,
             ["nickname"] = Nickname,
-            ["isLeader"] = root.Members?.ContainsKey(uid) == true && (root.Members[uid].IsLeader ?? false),
+            ["isLeader"] = isLeader,
             ["lastSeen"] = ServerTimestamp.Instance
         };
         await _db.SetAsync($"parties/{partyCode}/members/{uid}", member).ConfigureAwait(false);
 
         CurrentPartyCode = partyCode;
         CurrentUserId = uid;
-        ExpiresAt = root.Meta?.ExpiresAt;
-        IsLeader = (bool)(member["isLeader"] ?? false);
-        OrderLocked = root.Meta?.OrderLocked ?? false;
+        ExpiresAt = meta?.ExpiresAt;
+        IsLeader = isLeader;
+        OrderLocked = meta?.OrderLocked ?? false;
+        _sessionLostReason = null;
         PersistState();
 
         Plugin.Log.Info($"已加入隊伍：{partyCode}");
     }
-
-    public Task TryRejoinAsync(string partyCode, string? nickname = null) =>
-        JoinPartyAsync(partyCode, nickname);
 
     public async Task LeavePartyAsync()
     {
@@ -147,8 +172,9 @@ public sealed class PartyService
 
         try
         {
-            var remaining = await _db.GetAsync<Dictionary<string, PartyMember>>($"parties/{code}/members").ConfigureAwait(false);
-            if (remaining == null || remaining.Count == 0)
+            // 這裡數的是節點底下有沒有東西，不管讀不讀得懂：讀不懂就當空的會把還有人的隊伍刪掉。
+            var remaining = await _db.GetAsync<JsonElement?>($"parties/{code}/members").ConfigureAwait(false);
+            if (remaining is not { } left || !PartyJson.Children(left).Any())
             {
                 await _db.RemoveAsync($"parties/{code}").ConfigureAwait(false);
                 Plugin.Log.Info($"隊伍 {code} 已解散");
@@ -166,14 +192,8 @@ public sealed class PartyService
         var code = CurrentPartyCode!;
         var uid = CurrentUserId!;
 
-        var treasures = await _db.GetAsync<Dictionary<string, Treasure>>($"parties/{code}/treasures").ConfigureAwait(false);
-        var maxOrder = 0;
-        if (treasures != null)
-        {
-            foreach (var t in treasures.Values)
-                if (t.Order > maxOrder) maxOrder = t.Order;
-        }
-        var order = maxOrder + 1;
+        var treasures = await ReadTreasuresAsync(code).ConfigureAwait(false);
+        var order = treasures.Values.Select(t => t.Order).Append(0).Max() + 1;
 
         var payload = TreasureFactory.BuildNewTreasurePayload(treasure, order, uid, Nickname ?? "");
         var key = await _db.PushAsync($"parties/{code}/treasures", payload).ConfigureAwait(false);
@@ -204,6 +224,17 @@ public sealed class PartyService
         return key;
     }
 
+    /// <summary>用 REST 讀目前隊伍未完成的藏寶圖（依順序）；不靠串流，串流連線已滿時也讀得到。</summary>
+    public async Task<List<Treasure>> GetPendingTreasuresAsync()
+    {
+        EnsureInParty();
+        var map = await ReadTreasuresAsync(CurrentPartyCode!).ConfigureAwait(false);
+        return map.Values.Where(t => !t.Completed).OrderBy(t => t.Order).ToList();
+    }
+
+    private async Task<Dictionary<string, Treasure>> ReadTreasuresAsync(string code) =>
+        PartyJson.ReadTreasures(await _db.GetAsync<JsonElement>($"parties/{code}/treasures").ConfigureAwait(false));
+
     public async Task RemoveTreasureAsync(string firebaseKey)
     {
         EnsureInParty();
@@ -230,12 +261,6 @@ public sealed class PartyService
     {
         EnsureInParty();
         return _db.SetAsync($"parties/{CurrentPartyCode}/treasures/{firebaseKey}/player", player);
-    }
-
-    public Task UpdateTreasureOrderAsync(string firebaseKey, int newOrder)
-    {
-        EnsureInParty();
-        return _db.SetAsync($"parties/{CurrentPartyCode}/treasures/{firebaseKey}/order", newOrder);
     }
 
     public async Task SwapTreasureOrderAsync(string key1, string key2)
@@ -265,12 +290,9 @@ public sealed class PartyService
         if (!CanModifyOrder()) throw new Exception("順序已被房主鎖定，無法優化");
 
         var code = CurrentPartyCode!;
-        var treasuresMap = await _db.GetAsync<Dictionary<string, Treasure>>($"parties/{code}/treasures").ConfigureAwait(false);
-        if (treasuresMap == null || treasuresMap.Count <= 1)
+        var treasuresMap = await ReadTreasuresAsync(code).ConfigureAwait(false);
+        if (treasuresMap.Count <= 1)
             return (0, 0, 0);
-
-        // 把 firebaseKey 帶到物件上，optimize 完才知道要更新哪些 path
-        foreach (var (k, t) in treasuresMap) t.FirebaseKey = k;
 
         var byOrder = treasuresMap.Values.OrderBy(t => t.Order).ToList();
         var beforeStats = RouteOptimizer.Analyze(byOrder);
@@ -291,8 +313,7 @@ public sealed class PartyService
                 local.Order = newOrder;
         }
 
-        if (updates.Count > 0)
-            await _db.UpdateAsync($"parties/{code}/treasures", updates).ConfigureAwait(false);
+        await _db.UpdateAsync($"parties/{code}/treasures", updates).ConfigureAwait(false);
 
         Plugin.SyncService.NotifyTreasuresChanged();
 
@@ -302,12 +323,11 @@ public sealed class PartyService
     public async Task ClearCompletedAsync()
     {
         EnsureInParty();
-        var treasures = await _db.GetAsync<Dictionary<string, Treasure>>($"parties/{CurrentPartyCode}/treasures").ConfigureAwait(false);
-        if (treasures == null) return;
-        foreach (var (key, t) in treasures)
+        var code = CurrentPartyCode!;
+        foreach (var (key, t) in await ReadTreasuresAsync(code).ConfigureAwait(false))
         {
             if (t.Completed)
-                await _db.RemoveAsync($"parties/{CurrentPartyCode}/treasures/{key}").ConfigureAwait(false);
+                await _db.RemoveAsync($"parties/{code}/treasures/{key}").ConfigureAwait(false);
         }
     }
 
@@ -316,7 +336,7 @@ public sealed class PartyService
         EnsureInParty();
         Nickname = newNickname;
         await _db.SetAsync($"parties/{CurrentPartyCode}/members/{CurrentUserId}/nickname", newNickname).ConfigureAwait(false);
-        Plugin.Config.Nickname = newNickname;
+        Plugin.Config.SetNickname(Kind, newNickname);
         Plugin.Config.Save();
     }
 
@@ -330,25 +350,59 @@ public sealed class PartyService
         return newLocked;
     }
 
-    public Task HeartbeatAsync()
+    /// <summary>不在隊伍時什麼都不送。ct 取消＝離開隊伍或卸載：連同還在等登入或等回應的那一次一起中止。</summary>
+    public Task HeartbeatAsync(System.Threading.CancellationToken ct = default)
     {
-        if (!IsInParty) return Task.CompletedTask;
-        return _db.SetAsync($"parties/{CurrentPartyCode}/members/{CurrentUserId}/lastSeen",
-                            ServerTimestamp.Instance);
+        // 離隊會在別的執行緒清掉隊伍代碼：只讀一次，判斷與組路徑用同一個值。
+        var code = CurrentPartyCode;
+        if (string.IsNullOrEmpty(code)) return Task.CompletedTask;
+        return _db.SetAsync($"parties/{code}/members/{CurrentUserId}/lastSeen",
+                            ServerTimestamp.Instance, ct);
     }
 
     public bool CanModifyOrder() => IsLeader || !OrderLocked;
 
-    public void SetIsLeader(bool isLeader) => IsLeader = isLeader;
     public void SetOrderLocked(bool locked) => OrderLocked = locked;
     public void SetExpiresAt(long? expiresAt) => ExpiresAt = expiresAt;
 
-    private static string ResolveNickname(string? explicitName, string uid)
+    /// <summary>判定目前隊伍已不能用（只在隊伍中、且第一次判定時生效）；不清隊伍代碼，讓面板還看得到是哪一隊。</summary>
+    public void MarkSessionLost(string reason)
+    {
+        if (!IsInParty || _sessionLostReason != null) return;
+        _sessionLostReason = reason;
+        Plugin.Log.Information($"隊伍 {CurrentPartyCode} 已不能使用：{reason}；已停止同步與心跳，按「離開隊伍」清除");
+        _ = Task.Run(() =>
+        {
+            try { SessionLost?.Invoke(); }
+            catch (Exception ex) { Plugin.Log.Warning($"停止同步與心跳失敗：{ex.Message}"); }
+        });
+    }
+
+    /// <summary>使用者沒填（空白）時才自動決定；臨時伺服器不自動帶角色名，用「玩家xxxx」。</summary>
+    private async Task<string> ResolveNicknameAsync(string? explicitName, string uid)
     {
         if (!string.IsNullOrWhiteSpace(explicitName)) return explicitName!;
-        var auto = XivTreasureParty.Game.PlayerInfo.GetAutoNickname();
-        if (!string.IsNullOrWhiteSpace(auto)) return auto!;
+        if (Kind == BackendKind.Cycleapple)
+        {
+            var auto = await ReadAutoNicknameOnFrameworkAsync().ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(auto)) return auto!;
+        }
         return $"玩家{uid[..Math.Min(4, uid.Length)]}";
+    }
+
+    // 角色名要在 framework 執行緒讀（呼叫端在執行緒池）；接續一律回執行緒池，不在主執行緒上跑後面的網路請求。
+    private static Task<string?> ReadAutoNicknameOnFrameworkAsync()
+    {
+        if (FrameworkUnloadGuard.ShouldSkip("讀取角色名"))
+            return Task.FromResult<string?>(null);
+
+        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Plugin.Framework.RunOnFrameworkThread(() =>
+        {
+            try { tcs.TrySetResult(XivTreasureParty.Game.PlayerInfo.GetAutoNickname()); }
+            catch (Exception ex) { tcs.TrySetException(ex); }
+        });
+        return tcs.Task;
     }
 
     private void EnsureInParty()
@@ -358,9 +412,9 @@ public sealed class PartyService
 
     private void PersistState()
     {
-        Plugin.Config.LastPartyCode = CurrentPartyCode;
+        Plugin.Config.SetLastPartyCode(Kind, CurrentPartyCode);
         if (!string.IsNullOrWhiteSpace(Nickname))
-            Plugin.Config.Nickname = Nickname!;
+            Plugin.Config.SetNickname(Kind, Nickname!);
         Plugin.Config.Save();
     }
 
@@ -371,7 +425,16 @@ public sealed class PartyService
         ExpiresAt = null;
         IsLeader = false;
         OrderLocked = false;
-        Plugin.Config.LastPartyCode = null;
+        _sessionLostReason = null;
+        Plugin.Config.SetLastPartyCode(Kind, null);
         Plugin.Config.Save();
     }
+}
+
+/// <summary>
+/// 伺服器明確回報隊伍不存在或已過期，重試也不會成功；網路、認證、隊伍已滿都不會擲這個。
+/// </summary>
+public sealed class PartyGoneException : Exception
+{
+    public PartyGoneException(string message) : base(message) { }
 }

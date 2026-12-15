@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
-using ImGuiNET;
+using Dalamud.Bindings.ImGui;
 using XivTreasureParty.Data;
+using TcUiKit;
 using XivTreasureParty.Game;
 
 namespace XivTreasureParty.UI;
@@ -32,13 +34,13 @@ public sealed class AddTreasurePanel
         var currentGrade = grades[_gradeIndex];
 
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.BeginCombo("##grade", $"{currentGrade.Grade} {currentGrade.Name}"))
+        if (ImGui.BeginCombo("##grade", currentGrade.Label))
         {
             for (var i = 0; i < grades.Count; i++)
             {
                 var g = grades[i];
                 var selected = i == _gradeIndex;
-                var label = $"{g.Grade} {g.Name} [{(g.PartySize == 8 ? "8人" : "單人")}]";
+                var label = $"{g.Label} [{(g.PartySize == 8 ? "8人" : "單人")}]";
                 if (ImGui.Selectable(label, selected))
                 {
                     _gradeIndex = i;
@@ -101,7 +103,7 @@ public sealed class AddTreasurePanel
         ImGui.Spacing();
         var disabled = _busy;
         if (disabled) ImGui.BeginDisabled();
-        if (ImGui.Button("加入清單", new System.Numerics.Vector2(-1, 30)))
+        if (ImGui.Button("加入清單", new System.Numerics.Vector2(-1, UiScale.Px(30))))
         {
             var spot = currentSpot;
             RunAsync(async () =>
@@ -115,8 +117,19 @@ public sealed class AddTreasurePanel
         if (!string.IsNullOrEmpty(_status) && DateTime.UtcNow < _statusUntil)
         {
             ImGui.Spacing();
-            ImGui.TextColored(new System.Numerics.Vector4(0.4f, 0.9f, 0.4f, 1f), _status);
+            ImGui.TextColored(TcUi.ToneColor(TcTone.Ok), _status);
         }
+    }
+
+    /// <summary>本區塊隱藏時，自動預選／自動開圖仍開著但讀取功能已停用＝靜默不作用，要看得見。</summary>
+    internal void AppendHiddenAlerts(List<UiAlert> alerts, Configuration cfg)
+    {
+        if (cfg.ShowAddTreasure || Plugin.HuntReader.IsAvailable)
+            return;
+        if (!cfg.AutoCaptureOnDecode && !cfg.AutoOpenMapOnCapture)
+            return;
+        alerts.Add(new UiAlert("讀取藏寶圖功能停用（自動預選與自動開圖不會作用）", TcUi.ToneColor(TcTone.Warning),
+            "遊戲改版後特徵碼對不上或核對不符，要等插件更新。\n\n（「新增藏寶圖」已隱藏，可從「顯示項目」打開。）"));
     }
 
     /// <summary>
@@ -127,12 +140,12 @@ public sealed class AddTreasurePanel
     {
         if (!Plugin.HuntReader.IsAvailable)
         {
-            ImGui.TextDisabled("(讀取藏寶圖功能不可用，signature 解析失敗)");
+            ImGui.TextDisabled("(讀取藏寶圖功能停用：特徵碼對不上或核對不符，遊戲改版後需要更新)");
             ImGui.Spacing();
             return;
         }
 
-        if (ImGui.Button("從遊戲讀取當前藏寶圖", new System.Numerics.Vector2(-1, 26)))
+        if (ImGui.Button("從遊戲讀取當前藏寶圖", new System.Numerics.Vector2(-1, UiScale.Px(26))))
         {
             var decoded = Plugin.HuntReader.ReadAndResolve();
             if (decoded == null)
@@ -153,7 +166,7 @@ public sealed class AddTreasurePanel
             }
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("讀取你背包中最新一張已解碼的藏寶圖，預選下方欄位。按下『加入清單』才會推送到隊伍。");
+            TcUi.Tooltip("讀取你背包中最新一張已解碼的藏寶圖，預選下方欄位。按下『加入清單』才會推送到隊伍。");
 
         var autoCapture = Plugin.Config.AutoCaptureOnDecode;
         if (ImGui.Checkbox("打開藏寶圖時自動選取", ref autoCapture))
@@ -163,16 +176,17 @@ public sealed class AddTreasurePanel
             if (autoCapture) Plugin.HuntAutoCapture.Reset();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("偵測到玩家解碼新藏寶圖時自動幫你填好下方欄位（仍需按『加入清單』才推送）");
-        ImGui.SameLine();
+            TcUi.Tooltip("偵測到玩家解碼新藏寶圖時自動幫你填好下方欄位（仍需按『加入清單』才推送）");
+
         var autoOpen = Plugin.Config.AutoOpenMapOnCapture;
-        if (ImGui.Checkbox("同時打旗標", ref autoOpen))
+        if (ImGui.Checkbox("開圖後自動開啟地圖並設定旗標", ref autoOpen))
         {
             Plugin.Config.AutoOpenMapOnCapture = autoOpen;
             Plugin.Config.Save();
+            if (autoOpen) Plugin.HuntAutoCapture.Reset();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("讀取/偵測到藏寶圖時，同時在遊戲內開地圖並打旗標");
+            TcUi.Tooltip("偵測到玩家解碼新藏寶圖後，自動開啟對應地圖並把旗標設在寶藏位置；不需要同時開啟自動選取");
 
         ImGui.Spacing();
     }

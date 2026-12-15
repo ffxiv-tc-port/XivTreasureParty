@@ -51,7 +51,6 @@ public static class TreasureLocator
         try
         {
             var sheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Map>();
-            if (sheet == null) return 0;
             var row = sheet.GetRow((uint)mapId);
             return row.TerritoryType.RowId;
         }
@@ -71,7 +70,6 @@ public static class TreasureLocator
         try
         {
             var sheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Map>();
-            if (sheet == null) return null;
             var map = sheet.GetRow((uint)t.MapId);
             var territoryId = map.TerritoryType.RowId;
             if (territoryId == 0) return null;

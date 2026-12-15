@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 
 namespace XivTreasureParty.Firebase;
 
-public sealed class FirebaseDatabaseClient
+public sealed class FirebaseDatabaseClient : IDisposable
 {
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -17,22 +17,26 @@ public sealed class FirebaseDatabaseClient
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    private readonly string _dbUrl;
+    private readonly BackendSelector _backend;
     private readonly FirebaseAuthClient _auth;
     private readonly HttpClient _http = new();
 
-    public FirebaseDatabaseClient(string dbUrl, FirebaseAuthClient auth)
+    public FirebaseDatabaseClient(BackendSelector backend, FirebaseAuthClient auth)
     {
-        _dbUrl = dbUrl.TrimEnd('/');
+        _backend = backend;
         _auth = auth;
         _http.Timeout = TimeSpan.FromSeconds(20);
     }
 
+    /// <summary>網址與 token 取自同一個端點快照：token 只會送到簽發它的那個後端。</summary>
     private async Task<string> BuildUrlAsync(string path, CancellationToken ct)
     {
-        var token = await _auth.EnsureSignedInAsync(ct).ConfigureAwait(false);
-        return $"{_dbUrl}/{path.TrimStart('/')}.json?auth={Uri.EscapeDataString(token)}";
+        var endpoint = _backend.Current;
+        var token = await _auth.EnsureSignedInAsync(endpoint, ct).ConfigureAwait(false);
+        return $"{endpoint.DatabaseUrl}/{path.TrimStart('/')}.json?auth={Uri.EscapeDataString(token)}";
     }
+
+    public void Dispose() => _http.Dispose();
 
     public async Task<T?> GetAsync<T>(string path, CancellationToken ct = default)
     {
@@ -40,7 +44,7 @@ public sealed class FirebaseDatabaseClient
         using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new FirebaseException($"GET {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"GET {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         if (string.IsNullOrWhiteSpace(raw) || raw == "null") return default;
         return JsonSerializer.Deserialize<T>(raw, JsonOptions);
     }
@@ -51,7 +55,7 @@ public sealed class FirebaseDatabaseClient
         using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new FirebaseException($"exists {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"exists {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         return !string.IsNullOrWhiteSpace(raw) && raw != "null";
     }
 
@@ -67,7 +71,7 @@ public sealed class FirebaseDatabaseClient
         if (!resp.IsSuccessStatusCode)
         {
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new FirebaseException($"PUT {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"PUT {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         }
     }
 
@@ -83,7 +87,7 @@ public sealed class FirebaseDatabaseClient
         if (!resp.IsSuccessStatusCode)
         {
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new FirebaseException($"PATCH {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"PATCH {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         }
     }
 
@@ -98,10 +102,9 @@ public sealed class FirebaseDatabaseClient
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new FirebaseException($"POST {path} 失敗 ({(int)resp.StatusCode}): {raw}");
-        var doc = JsonSerializer.Deserialize<PushResponse>(raw)
-                  ?? throw new FirebaseException("push 回應無法解析");
-        return doc.Name;
+            throw new FirebaseHttpException($"POST {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
+        var name = JsonSerializer.Deserialize<PushResponse>(raw)?.Name;
+        return !string.IsNullOrEmpty(name) ? name : throw new FirebaseException("push 回應無法解析");
     }
 
     public async Task RemoveAsync(string path, CancellationToken ct = default)
@@ -111,19 +114,27 @@ public sealed class FirebaseDatabaseClient
         if (!resp.IsSuccessStatusCode)
         {
             var raw = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new FirebaseException($"DELETE {path} 失敗 ({(int)resp.StatusCode}): {raw}");
+            throw new FirebaseHttpException($"DELETE {path} 失敗 ({(int)resp.StatusCode}): {raw}", (int)resp.StatusCode);
         }
     }
 
     private sealed class PushResponse
     {
-        [JsonPropertyName("name")] public string Name { get; set; } = "";
+        [JsonPropertyName("name")] public string? Name { get; set; }
     }
 }
 
 public class FirebaseException : Exception
 {
     public FirebaseException(string message) : base(message) { }
+}
+
+/// <summary>REST 請求被伺服器以非 2xx 回應。</summary>
+public sealed class FirebaseHttpException : FirebaseException
+{
+    public int StatusCode { get; }
+
+    public FirebaseHttpException(string message, int statusCode) : base(message) => StatusCode = statusCode;
 }
 
 /// <summary>
@@ -135,23 +146,4 @@ public static class ServerTimestamp
 {
     public static readonly IReadOnlyDictionary<string, string> Instance =
         new Dictionary<string, string> { [".sv"] = "timestamp" };
-}
-
-/// <summary>
-/// 保留相容性 (若未來改用強型別)，現階段不主動掛載到 JsonOptions。
-/// </summary>
-public sealed class ServerTimestampConverter : JsonConverter<IReadOnlyDictionary<string, string>>
-{
-    public override IReadOnlyDictionary<string, string>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        reader.Skip();
-        return null;
-    }
-
-    public override void Write(Utf8JsonWriter writer, IReadOnlyDictionary<string, string> value, JsonSerializerOptions options)
-    {
-        writer.WriteStartObject();
-        foreach (var (k, v) in value) writer.WriteString(k, v);
-        writer.WriteEndObject();
-    }
 }

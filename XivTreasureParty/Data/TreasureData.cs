@@ -32,11 +32,6 @@ public static class TreasureData
 {
     private static readonly IReadOnlyList<TreasureSpot> _all = Parse(TreasuresRaw.Data);
 
-    public static IReadOnlyList<TreasureSpot> All => _all;
-
-    public static IEnumerable<TreasureSpot> ByItemId(int itemId)
-        => _all.Where(t => t.ItemId == itemId);
-
     public static IEnumerable<int> MapsForItem(int itemId)
         => _all.Where(t => t.ItemId == itemId).Select(t => t.MapId).Distinct();
 
